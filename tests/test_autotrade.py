@@ -117,26 +117,34 @@ class FakeClient:
 
 
 def test_check_rule_allows_under_limits():
-    state = check_rule(FakeClient(trades=1), autotrade_cfg(), NOW)
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    state = check_rule(FakeClient(trades=1), cfg, NOW)
     assert state["allowed"] is True
     assert state["trades_today"] == 1
     assert state["load_pct"] == 10.0
 
 
 def test_check_rule_allows_few_trades():
-    state = check_rule(FakeClient(trades=3), autotrade_cfg(), NOW)
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    state = check_rule(FakeClient(trades=3), cfg, NOW)
     assert state["allowed"] is True
     assert state["trades_today"] == 3
 
 
 def test_check_rule_blocks_max_trades_per_day():
-    state = check_rule(FakeClient(trades=50), autotrade_cfg(), NOW)
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    state = check_rule(FakeClient(trades=50), cfg, NOW)
     assert state["allowed"] is False
     assert "сделок" in state["reason"]
 
 
 def test_check_rule_blocks_high_load():
-    state = check_rule(FakeClient(trades=1, load_equity=100000, invested=98000), autotrade_cfg(), NOW)
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    state = check_rule(FakeClient(trades=1, load_equity=100000, invested=98000), cfg, NOW)
     assert state["allowed"] is False
     assert "нагрузка" in state["reason"]
 
