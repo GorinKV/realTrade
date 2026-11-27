@@ -17,6 +17,21 @@ from pretrade import load_config
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
+MOEX_INDEX = "RTSI@MISX"
+MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
+
+
+def index_change_pct(c: FinamClient) -> float | None:
+    """Дневная процентная изменение индекса МосБиржи (RTSI@MISX); None если нет данных."""
+    try:
+        q = c.quote(MOEX_INDEX) or {}
+    except Exception:
+        return None
+    last = num(q.get("last"))
+    open_ = num(q.get("open"))
+    if not last or not open_ or open_ <= 0:
+        return None
+    return (last / open_ - 1.0) * 100.0
 
 
 def _trail_params(cfg: dict | None = None) -> tuple[float, float]:
@@ -44,12 +59,19 @@ def trail_longs(c: FinamClient) -> None:
         if profit_pct < 1.0:
             continue
         aggressive_from, aggressive_trail = _trail_params()
+        market_tighten = (index_change_pct(c) or 0.0) < 0.0  # индекс падает -> стоп строже
         if profit_pct > aggressive_from:
             # Агрессивный трейлинг: стоп в aggressive_trail от текущей цены
-            target_sl = last * (1.0 - aggressive_trail)
+            dist = aggressive_trail
+            if market_tighten:
+                dist = min(dist, MOEX_TIGHTEN_FRACTION)  # индекс падает -> стоп поменьше (построже)
+            target_sl = last * (1.0 - dist)
         else:
             # Классический трейлинг: стоп = вход + (прибыль - 1)% -> в безубыток при >1%
-            target_sl = entry * (1.0 + max(0.0, profit_pct - 1.0) / 100.0)
+            if market_tighten:
+                target_sl = entry  # индекс падает -> стоп строже: ужесточить до безубытка
+            else:
+                target_sl = entry * (1.0 + max(0.0, profit_pct - 1.0) / 100.0)
         target_sl = round(target_sl, 4)
         if last:
             target_sl = min(target_sl, last - 0.001)  # SL должен быть ниже цены

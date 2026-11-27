@@ -5,11 +5,17 @@ import control_positions
 
 
 class FakeClient:
-    def __init__(self, positions, orders=None):
+    def __init__(self, positions, orders=None, index_last=90.0, index_open=90.0):
         self.positions_list = positions
         self.orders = orders or []
         self.canceled = []
         self.placed = []
+        self.index_last = index_last
+        self.index_open = index_open
+
+    def quote(self, symbol):
+        assert symbol == "RTSI@MISX"
+        return {"last": {"value": str(self.index_last)}, "open": {"value": str(self.index_open)}}
 
     def positions(self):
         return self.positions_list
@@ -77,3 +83,28 @@ def test_trail_params_defaults_and_config(monkeypatch):
     assert control_positions._trail_params() == (3.0, 0.005)
     cfg = {"trailing": {"stocks": {"aggressive_from_profit_pct": 2.5, "aggressive_trail_frac": 0.004}}}
     assert control_positions._trail_params(cfg) == (2.5, 0.004)
+
+
+def test_trail_tightens_stop_when_moex_index_falls():
+    """Если индекс МосБиржи падает — стоп ужесточивается (поменьше дистанция до цены)."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 4, 275.06, 285.0, 39.76)],
+        index_last=895.0,   # индекс падает (было ~895.6)
+        index_open=895.6,
+    )
+    control_positions.trail_longs(client)
+    assert len(client.placed) == 1
+    # aggressive_trail 0.005, но индекс падает -> dist = min(0.005, 0.003) = 0.003
+    assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.003)
+
+
+def test_trail_not_tightened_when_moex_index_rises():
+    """Если индекс МосБиржи растёт — стоп по обычной агрессивной дистанции."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 4, 275.06, 285.0, 39.76)],
+        index_last=900.0,   # индекс растёт
+        index_open=895.6,
+    )
+    control_positions.trail_longs(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.005)
