@@ -17,6 +17,7 @@ from pretrade import load_config
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
+STOP_LOSS_FRAC = 0.005  # дистанция стоп-лосса от цены для unprotected лонгов
 MOEX_INDEX = "RTSI@MISX"
 MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
 
@@ -112,9 +113,53 @@ def trail_longs(c: FinamClient) -> None:
                     print(f"{sym}: ВОССТАНОВИТЬ СТОП НЕ УДАЛОСЬ: {exc2}")
 
 
+def place_stops_for_unprotected(c: FinamClient) -> None:
+    """Длины без активного SLTP получают стоп-лосс (STOP_LOSS_FRAC от цены).
+
+    Трейлинг (trail_longs) проставляет стоп только при прибыли > 1%, поэтому
+    unprotected-позиции без стопа — в т.ч. убыточные лонги — оставались без
+    защиты. По standing-процедуре владельца стопы не должны забываться.
+    """
+    active = {o.get("sltp_order", {}).get("symbol"): o for o in c.active_orders() if o.get("sltp_order")}
+    for p in c.positions() or []:
+        qty = num(p.get("quantity"))
+        if not qty or qty < 0:  # только лонги
+            continue
+        sym = norm_symbol(p.get("symbol") or "")
+        s = active.get(sym) or {}
+        sltp = s.get("sltp_order") or {}
+        if num(sltp.get("sl_price")):
+            continue  # уже есть стоп — не трогаем
+        entry = num(p.get("average_price"))
+        last = num(p.get("current_price"))
+        if not last:
+            continue
+        qty_i = int(qty)
+        target_sl = min(entry, last) * (1.0 - STOP_LOSS_FRAC)
+        target_sl = round(target_sl, 4)
+        if not target_sl or target_sl >= last:
+            continue
+        ladder: list[float] = []
+        for cand in (target_sl, round(target_sl, 3), round(target_sl, 2), round(target_sl, 1)):
+            if cand not in ladder and 0 < cand < last:
+                ladder.append(cand)
+        placed = False
+        for cand in ladder:
+            try:
+                c.place_sltp(sym, "SIDE_SELL", qty_i, sl_price=cand, comment=f"stop loss (unprotected, PnL {num(p.get('unrealized_pnl'), 0):+.2f} ₽)")
+                print(f"{sym}: SL {cand:.4f} (unprotected) поставлен")
+                placed = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        if not placed:
+            print(f"{sym}: не удалось выставить SL {target_sl}: {last_exc}")
+
+
 def main() -> None:
     c = FinamClient()
     trail_longs(c)
+    place_stops_for_unprotected(c)
     active = {o.get("sltp_order", {}).get("symbol"): o for o in c.active_orders() if o.get("sltp_order")}
     positions = c.positions()
     print(f"## Контроль позиций {c.account_id}")

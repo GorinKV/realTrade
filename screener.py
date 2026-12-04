@@ -15,12 +15,17 @@
 
 Сделочный план (только long, шортов на счёте нет):
   вход  = пробой дневного максимума + 0.1*ATR (для breakout),
-          либо текущая цена (для pullback);
+          либо текущая цена (для pullback / bounce — отскок от плотности);
   стоп  = вход − 1.2*ATR, но не выше дневного минимума;
   цель  = вход + 2.5*ATR;
   размер = риск 0.5% equity / (вход − стоп), кратно лоту и в пределах кэша.
 
 Комиссия: 0.3%/сторона => 0.6% на круг. Кандидаты с целью < 1.5% отбрасываются.
+
+Сетап «bounce» (отскок от плотности): pullback-в зоне (цена у SMA*0,99,
+позиция в дневном диапазоне) + плотный бид-уровень в стакане T-Invest
+(объём в пределах ±20% от цены >= 25% от общего объёма бидов) — вход по
+текущей цене (отскок), стоп/цель как у pullback.
 """
 from __future__ import annotations
 
@@ -195,8 +200,8 @@ def score_candidate(row: dict, stats: dict, elapsed: float, direction: int = 1) 
     return round(min(score, 100.0), 1)
 
 
-def classify(row: dict, stats: dict) -> str:
-    """Тип сетапа: breakout / pullback / breakdown / range."""
+def classify(row: dict, stats: dict, density: bool = False) -> str:
+    """Тип сетапа: breakout / pullback / bounce (отскок от плотности) / breakdown / range."""
     chg = day_change_pct(row)
     pir = pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), _f(row.get("LAST")))
     sma = stats.get("sma") or 0.0
@@ -206,6 +211,8 @@ def classify(row: dict, stats: dict) -> str:
     if chg > 0 and last >= sma and pir >= 0.7:
         return "breakout"
     if chg > 0 and last >= sma * 0.99:
+        if density:
+            return "bounce"
         return "pullback"
     if chg < 0 and last <= sma and pir <= 0.3:
         return "breakdown"
@@ -223,21 +230,73 @@ def size_position(entry: float, stop: float, equity: float, risk_pct: float, lot
     return max(lots, 0)
 
 
-def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None) -> dict:
+def _pullback_density(row: dict, stats: dict) -> float | None:
+    """Pullback-в зоне плотности: отскок от плотности возможен.
+
+    Условия: день вырос (chg > 0), цена в зоне поддержки (last >= SMA*0,99),
+    позиция в дневном диапазоне (pir < 0,6) — и в стакане T-Invest бид-уровень
+    в пределах ±20% от цены содержит >= 25% от общего объёма бидов (плотность).
+
+    Возвращает уровень плотности (цена бида-уровня) или None, если плотности нет.
+    """
+    chg = day_change_pct(row)
+    if chg <= 0:
+        return None
+    last = _f(row.get("LAST")) or 0.0
+    sma = stats.get("sma") or 0.0
+    if last <= 0 or sma <= 0 or last < sma * 0.99:
+        return None
+    pir = pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), last)
+    if pir is None or pir > 0.6:
+        return None
+    ticker = str(row.get("SECID") or "")
+    if not ticker:
+        return None
+    try:
+        from marketdata import orderbook
+
+        ob = orderbook(ticker, depth=10)
+    except Exception:  # noqa: BLE001 - без стакана плотность не подтверждается
+        return None
+    if not ob:
+        return None
+    bids = ob.get("bids") or []
+    if not bids:
+        return None
+    near = [b for b in bids if abs(float(b.get("price") or 0) - last) <= max(0.05, last * 0.2)]
+    if not near:
+        return None
+    total = sum(float(b.get("quantity") or 0) for b in bids)
+    zone_vol = sum(float(b.get("quantity") or 0) for b in near)
+    if total <= 0 or zone_vol < total * 0.25:
+        return None
+    support = max((float(b.get("price") or 0) for b in near if float(b.get("price") or 0) <= last), default=None)
+    return support
+
+
+BOUNCE_ENTRY_FRAC = 0.0005  # вход «bounce» — на ~0.05% (пара пунктов) выше плотности
+
+
+def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None, setup: str | None = None, density: float | None = None) -> dict:
     cfg = {**DEFAULTS, **(cfg or {})}
     last = _f(row.get("LAST")) or 0.0
     high, low = _f(row.get("HIGH")), _f(row.get("LOW"))
     atr_pct = stats.get("atr_pct") or 0.0
     atr = last * atr_pct / 100 if last else 0.0
     lotsize = int(_f(row.get("LOTSIZE"), 1) or 1)
-    setup = classify(row, stats)
+    setup = setup or classify(row, stats)
 
     if setup == "breakout" and high:
         entry = high + 0.1 * atr
+        stop = entry - 1.2 * atr
+    elif setup == "bounce" and density is not None:
+        # отскок от плотности: стоп у плотности, вход чуть выше (пара пунктов)
+        stop = float(density)
+        entry = stop * (1.0 + BOUNCE_ENTRY_FRAC)
     else:
         entry = last
-    stop = entry - 1.2 * atr
-    if low:
+        stop = entry - 1.2 * atr
+    if setup != "bounce" and low:
         stop = min(stop, low - 0.05 * atr)
     target = entry + 2.5 * atr
     lots = size_position(entry, stop, equity, cfg["risk_pct"], lotsize, cash)
@@ -313,7 +372,13 @@ def screen(
 
         direction = 1 if chg >= 0 else -1
         score = score_candidate(row, stats, elapsed, direction)
-        plan = trade_plan(row, stats, equity, cash, cfg)
+        setup = classify(row, stats)
+        density_level = None
+        if setup == "pullback":
+            density_level = _pullback_density(row, stats)
+            if density_level is not None:
+                setup = "bounce"  # отскок от плотности подтверждён стаканом
+        plan = trade_plan(row, stats, equity, cash, cfg, setup=setup, density=density_level)
         if not plan["cost_ok"]:
             continue
         if plan["setup"] == "breakdown":
@@ -398,7 +463,7 @@ def render_markdown(result: dict) -> str:
         )
     lines += [
         "",
-        "Вход — пробой дневного максимума +0.1 ATR (breakout) или текущая цена (pullback). "
+        "Вход — пробой дневного максимума +0.1 ATR (breakout) или текущая цена (pullback / bounce — отскок от плотности). "
         "Стоп 1.2 ATR, цель 2.5 ATR. Риск 0.5% equity на сделку; комиссия 0.3%/сторона уже учтена в фильтре.",
     ]
     return "\n".join(lines) + "\n"

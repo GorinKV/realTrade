@@ -207,7 +207,7 @@ def render(result: dict, port_lines: list[str], portfolio: dict, trade_text: str
         )
     lines += [
         "",
-        "Вход: пробой дневного максимума +0.1 ATR (breakout) либо текущая цена (pullback). "
+        "Вход: пробой дневного максимума +0.1 ATR (breakout) либо текущая цена (pullback / bounce — отскок от плотности). "
         "Стоп 1.2 ATR, цель 2.5 ATR. Риск 0.5% equity; лоты посчитаны от equity и кэша Finam.",
         "Данные: MOEX ISS (весь рынок) + T-Invest (стакан/лента). Исполнение и проверка перед сделкой: Финам.",
     ]

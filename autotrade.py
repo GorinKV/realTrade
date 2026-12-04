@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -216,6 +217,27 @@ def _entry_price(client: FinamClient, symbol: str, fallback: float) -> float:
     return fallback
 
 
+def monitor_bounce_order(client: FinamClient, symbol: str, density: float, order_id: str, max_polls: int = 6, delay_s: float = 20.0) -> dict:
+    """За лимитной заявкой bounce-сетапа: если плотность ушла (last <= плотность) — снять заявку.
+
+    Вход «bounce» ставится чуть выше плотности (стоп у плотности). Следим за
+    лимит-ордером: при уходе плотности (пробое стоп-уровня) заявку отменяем.
+    """
+    for _ in range(max_polls):
+        time.sleep(delay_s)
+        status = str((client.order(order_id) or {}).get("status") or "")
+        if status and status != "ORDER_STATUS_NEW":
+            return {"status": "done", "order_status": status}
+        try:
+            last = num(client.quote(symbol).get("last"))
+        except Exception:  # noqa: BLE001
+            last = None
+        if last is not None and density and last <= density:
+            client.cancel_order(order_id)
+            return {"status": "cancelled", "order_status": status, "reason": f"плотность ушла: last {last} <= {density}"}
+    return {"status": "timeout", "order_status": "ORDER_STATUS_NEW"}
+
+
 def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = None) -> dict:
     """Купить лучшего кандидата на size_pct_of_equity % депозита; затем SL/TP."""
     lotsize = int(cand.get("lotsize") or 1)
@@ -299,6 +321,10 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
             result["sltp"] = {"error": "в плане нет стопа/цели"}
     elif not filled:
         result["sltp"] = {"error": "заявка не исполнена — защиту выставить после фила"}
+        if str(plan.get("setup")) == "bounce" and order.get("order_id"):
+            result["bounce_monitor"] = monitor_bounce_order(
+                client, symbol, float(plan.get("stop") or 0.0), str(order.get("order_id"))
+            )
 
     _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade", **result})
     return result

@@ -76,6 +76,51 @@ def test_classify_breakout_pullback_breakdown():
     assert screener.classify(_row(LAST=None), _stats()) == "range"
 
 
+def test_classify_bounce_from_density():
+    row = _row(LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, LOW=99.5)
+    stats = _stats(sma=95.0, atr_pct=3.0)
+    assert screener.classify(row, stats, density=True) == "bounce"
+    assert screener.classify(row, stats, density=False) == "pullback"
+
+
+def test_trade_plan_bounce_geometry():
+    row = _row(LAST=100.5, HIGH=101.0, LOW=99.5, LASTTOPREVPRICE=1.0)
+    plan = screener.trade_plan(row, _stats(sma=95.0, atr_pct=3.0), equity=100_000, cash=100_000, setup="bounce", density=100.0)
+    assert plan["setup"] == "bounce"
+    assert plan["stop"] == pytest.approx(100.0)  # стоп у плотности
+    assert plan["entry"] > plan["stop"]  # вход чуть выше плотности (пара пунктов)
+    assert plan["target"] > plan["entry"]
+    assert plan["rr"] > 1.5
+    assert plan["cost_ok"] is True
+
+
+def test_screen_bounce_setup_from_density(monkeypatch):
+    monkeypatch.setattr(screener, "_pullback_density", lambda row, stats: 100.0)
+    universe = [
+        _row(SECID="BOUN", LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, LOW=99.5, VALTODAY_RUR=500_000_000.0),
+    ]
+    history = {
+        "BOUN": [
+            {"TRADEDATE": f"2026-11-{d:02d}", "VALUE": 100_000_000, "HIGH": 103, "LOW": 99, "CLOSE": 101}
+            for d in range(10, 22)
+        ],
+    }
+    result = screener.screen(
+        equity=100_000,
+        cash=100_000,
+        top=10,
+        now=datetime(2026, 11, 24, 12, 0, tzinfo=MSK),
+        universe=universe,
+        history=history,
+    )
+    tickers = [c["ticker"] for c in result["candidates"]]
+    assert "BOUN" in tickers
+    cand = [c for c in result["candidates"] if c["ticker"] == "BOUN"][0]
+    assert cand["plan"]["setup"] == "bounce"
+    assert cand["plan"]["stop"] == pytest.approx(100.0)
+    assert cand["plan"]["entry"] > cand["plan"]["stop"]
+
+
 def test_size_position_respects_risk_and_cash():
     # риск 0.5% от 100 000 = 500 ₽; риск на акцию 10 ₽ -> 50 акций
     assert screener.size_position(100.0, 90.0, equity=100_000, risk_pct=0.5, lotsize=10, cash=1_000_000) == 5
