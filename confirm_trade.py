@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Интерактивный execution-controller для tinvest-mcp.
+"""Legacy execution-controller для tinvest-mcp — ЗАБЛОКИРОВАН.
 
-Контракт MCP отдаёт post_order «доверенному UI/контроллеру», а не агенту.
-Этот CLI и есть контроллер: он создаёт proposal с проверками риска, показывает
-карточку и отправляет заявку ТОЛЬКО после нажатия Enter оператором.
+Политика проекта: Т-Инвест — только источник данных, торговля — только Финам
+(finam_client.py). Скрипт оставлен как справка по MCP-контракту; при запуске
+печатает отказ и выходит с кодом 2. Обход только для отладки:
+TINVEST_EXECUTION_ALLOWED=1.
 
-Примеры:
+Примеры (не работают без явного обхода):
     python confirm_trade.py --ticker VKCO --lots 1 --limit 214.60
-    python confirm_trade.py --ticker VKCO --lots 1 --urgency patient --stop 213.80
 """
 
 from __future__ import annotations
@@ -154,6 +154,14 @@ def seconds_left(expires_at: str) -> float:
 
 
 def main() -> int:
+    if os.environ.get("TINVEST_EXECUTION_ALLOWED") != "1":
+        print(
+            "⛔ Т-Инвест не используется для торговли (политика: только данные).\n"
+            "   Заявки — через finam_client.py (Finam Trade API).\n"
+            "   Legacy-обход только для отладки: TINVEST_EXECUTION_ALLOWED=1",
+            file=sys.stderr,
+        )
+        return 2
     ap = argparse.ArgumentParser(description="Подтверждение и отправка заявки (execution controller)")
     ap.add_argument("--ticker", help="тикер, например VKCO")
     ap.add_argument("--uid", help="instrument_uid (вместо --ticker)")

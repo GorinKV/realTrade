@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""Исполняющий контроллер для T-Invest через REST (без gRPC/MCP).
+"""Legacy REST-контроллер исполнения T-Инвест — ЗАБЛОКИРОВАН.
 
-Зачем: gRPC-канал Т-Инвестиций сегодня периодически недоступен, а REST работает
-стабильно. Скрипт делает то же, что MCP: показывает карточку заявки с проверками
-и отправляет её ТОЛЬКО после нажатия Enter оператором.
-
-Проверки берутся из config.toml MCP: только LIMIT, сумма <= max_order_rub,
-отклонение цены <= max_price_deviation_pct, хватает кэша.
-
-    python confirm_trade_rest.py --ticker VKCO --lots 1 --limit 214.00 --stop 212.90
-    python confirm_trade_rest.py --ticker VKCO --lots 1 --limit 214.00 --dry-run
+Политика проекта: Т-Инвест — только источник данных, торговля — только Финам
+(finam_client.py). Скрипт оставлен как справка; при запуске печатает отказ и
+выходит с кодом 2. Обход только для отладки: TINVEST_EXECUTION_ALLOWED=1.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -100,6 +95,14 @@ def ask() -> None:
 
 
 def main() -> int:
+    if os.environ.get("TINVEST_EXECUTION_ALLOWED") != "1":
+        print(
+            "⛔ Т-Инвест не используется для торговли (политика: только данные).\n"
+            "   Заявки — через finam_client.py (Finam Trade API).\n"
+            "   Legacy-обход только для отладки: TINVEST_EXECUTION_ALLOWED=1",
+            file=sys.stderr,
+        )
+        return 2
     ap = argparse.ArgumentParser()
     ap.add_argument("--ticker", required=False)
     ap.add_argument("--uid", help="instrument_uid вместо --ticker")
