@@ -38,6 +38,9 @@ AUTOTRADE_DEFAULTS: dict = {
     "min_move_pct": 1.5,
     "require_flow_not_against": True,
     "with_protection": True,
+    # Фонды (БПИФ/ETF) волатильнее и хуже переносят просадку — покупаем
+    # половину обычного размера (10% депозита -> 5%).
+    "fund_size_multiplier": 0.5,
 }
 
 
@@ -119,6 +122,14 @@ def size_lots(
         budget = min(budget, max_order_value)
     budget = min(budget, cash * 0.95)
     return max(int(budget // (price * lotsize)), 0)
+
+
+def size_pct_for(cand: dict, cfg: dict) -> float:
+    """Процент депозита на сделку: фонды (БПИФ/ETF) — вдвое меньше."""
+    pct = float(cfg.get("size_pct_of_equity", 10.0))
+    if cand.get("is_fund"):
+        pct *= float(cfg.get("fund_size_multiplier", 0.5))
+    return pct
 
 
 def pick_best(candidates: list[dict], cfg: dict) -> dict | None:
@@ -249,18 +260,19 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
     equity = num(account.get("equity"), 0.0) or 0.0
     cash = client.cash_rub()
     trades_cfg = load_config()
+    size_pct = size_pct_for(cand, cfg)
     lots = size_lots(
         equity,
         price,
         lotsize,
-        float(cfg["size_pct_of_equity"]),
+        size_pct,
         cash,
         float(trades_cfg.get("max_order_value_rub", 1e12)),
     )
     if lots <= 0:
         result = {
             "status": "skipped",
-            "reason": f"{cfg['size_pct_of_equity']}% депозита ({equity * float(cfg['size_pct_of_equity']) / 100:.0f} ₽) "
+            "reason": f"{size_pct}% депозита ({equity * size_pct / 100:.0f} ₽) "
                       f"не хватает на лот {symbol} по {price}",
         }
         _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_skipped", **result})
@@ -297,7 +309,7 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         "symbol": symbol,
         "quantity": quantity,
         "lots": lots,
-        "size_pct": cfg["size_pct_of_equity"],
+        "size_pct": size_pct,
         "limit_price": round(price, 4),
         "order_id": order.get("order_id"),
         "order_status": status,

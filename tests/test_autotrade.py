@@ -76,6 +76,13 @@ def _cand(ticker="AAA", score=70, spread=0.1, move=4.0, rr=2.0, flow=None):
     }
 
 
+def test_size_pct_halves_for_funds():
+    cfg = autotrade_cfg()
+    assert autotrade.size_pct_for({"is_fund": False}, cfg) == 10.0
+    assert autotrade.size_pct_for({"is_fund": True}, cfg) == 5.0
+    assert autotrade.size_pct_for({"is_fund": True}, {**cfg, "fund_size_multiplier": 0.4}) == 4.0
+
+
 def test_pick_best_excludes_against_flow_and_wide_spread():
     candidates = [
         _cand("AGAINST", score=95, flow={"bias": -60, "against": True, "confirmed": False}),

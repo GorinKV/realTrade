@@ -14,10 +14,11 @@
   * лимитная цена отличается от последней больше max_price_deviation_pct;
   * не хватает кэша (BUY) или позиции (SELL);
   * стоимость заявки выше max_order_value_rub или доли equity;
-  * уже есть активная заявка по этому символу в ту же сторону.
+  * уже есть активная заявка по этому символу в ту же сторону;
+  * вне торговой сессии или в выходной день.
 
-Предупреждения (не блокируют): вне основной сессии, широкий спред при
-маркет-заявке, цена далеко от VWAP.
+Предупреждения (не блокируют): широкий спред при маркет-заявке;
+для защитных SL/TP — вне сессии (стоп можно ставить и после закрытия).
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ DEFAULT_CONFIG: dict = {
     "max_price_deviation_pct": 1.0,
     "max_order_value_rub": 50_000,
     "max_position_share_pct": 25.0,
-    "commission_pct": 0.3,
+    "commission_pct": 0.075,          # проверено по отчёту Finam: 0.065% брокер + 0.01% бирж. сбор
     "risk_pct": 0.5,
     "quote_max_age_sec": 300,
     "allow_market_orders": True,
@@ -97,6 +98,8 @@ def load_config(path: Path = CONFIG_FILE) -> dict:
 def _in_session(now: datetime, cfg: dict) -> tuple[bool, str]:
     session = cfg.get("session") or {}
     now = now.astimezone(MSK)
+    if now.weekday() >= 5:
+        return False, "выходной день (биржа не торгует)"
     minutes = now.hour * 60 + now.minute
 
     def parse(text: str, fallback: int) -> int:
@@ -188,7 +191,6 @@ def preflight(
             "кратность лоту",
             lotsize > 0 and quantity % lotsize == 0,
             f"{quantity} шт / лот {lotsize}",
-            blocking=False,
         )
     )
 
@@ -267,7 +269,6 @@ def preflight(
                 "доля equity",
                 share <= float(cfg["max_position_share_pct"]),
                 f"{share:.1f}% equity (макс {cfg['max_position_share_pct']}%)",
-                blocking=False,
             )
         )
 
@@ -278,7 +279,7 @@ def preflight(
     except Exception as exc:  # noqa: BLE001
         checks.append(Check("дубли", False, f"не удалось проверить: {exc}"))
     session_ok, session_note = _in_session(now, cfg)
-    checks.append(Check("сессия", session_ok, session_note, blocking=False))
+    checks.append(Check("сессия", session_ok, session_note))
 
     ok = not any(not c.ok and c.blocking for c in checks)
     card = {

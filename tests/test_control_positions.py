@@ -29,14 +29,17 @@ class FakeClient:
         return {"order_id": order_id, "status": "ORDER_STATUS_DISABLED"}
 
     def place_sltp(self, symbol, side, quantity, *, sl_price=None, tp_price=None, comment="", **kw):
-        self.placed.append({"symbol": symbol, "quantity": quantity, "sl": sl_price, "comment": comment})
+        self.placed.append({"symbol": symbol, "quantity": quantity, "sl": sl_price,
+                            "tp": tp_price, "comment": comment})
         order = {
             "order_id": f"new{len(self.placed)}",
             "status": "ORDER_STATUS_WATCHING",
             "sltp_order": {
                 "symbol": symbol,
-                "quantity_sl": {"value": str(quantity)},
-                "sl_price": {"value": str(sl_price)},
+                "quantity_sl": {"value": str(quantity if sl_price is not None else 0)},
+                "sl_price": {"value": str(sl_price or 0)},
+                "quantity_tp": {"value": str(quantity if tp_price is not None else 0)},
+                "tp_price": {"value": str(tp_price or 0)},
             },
         }
         self.orders.append(order)
@@ -51,6 +54,123 @@ def _pos(symbol, qty, entry, last, pnl):
         "current_price": {"value": str(last)},
         "unrealized_pnl": {"value": str(pnl)},
     }
+
+
+def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None):
+    return {
+        "order_id": oid,
+        "status": "ORDER_STATUS_WATCHING",
+        "sltp_order": {
+            "symbol": symbol,
+            "quantity_sl": {"value": str(qty)},
+            "sl_price": {"value": str(sl)},
+            "quantity_tp": {"value": str(tp_qty if tp_qty is not None else (qty if tp else 0))},
+            "tp_price": {"value": str(tp or 0)},
+        },
+    }
+
+
+def test_place_stops_tops_up_partial_coverage():
+    """BTBR 40 шт, SL на 30 → добавляется стоп ровно на 10 шт."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 30, 90.0)],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["quantity"] == 10
+    assert client.placed[0]["sl"] == 94.525  # min(100, 95) * (1 - 0.005)
+    assert "top-up 10/40" in client.placed[0]["comment"]
+
+
+def test_place_stops_skips_full_coverage():
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 90.0)],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert client.placed == []
+
+
+def test_place_stops_warns_about_over_coverage(capsys):
+    """SL больше позиции — не трогаем, но предупреждаем (возможны дубли)."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 50, 90.0)],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert client.placed == []
+    assert "лишняя защита" in capsys.readouterr().out
+
+
+def test_trail_consolidates_multiple_stops_into_one():
+    """Несколько SL по символу → один стоп на весь объём, дублей не остаётся."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 104.0, 160.0)],
+        orders=[_sl_order("T@MISX", 30, 101.0, "a"), _sl_order("T@MISX", 10, 101.5, "b")],
+    )
+    control_positions.trail_longs(client)
+    assert client.canceled == ["a", "b"]
+    assert len(client.placed) == 1
+    assert client.placed[0]["quantity"] == 40
+    assert client.placed[0]["sl"] == 103.48  # 104 * (1 - 0.005)
+
+
+def test_trail_sets_take_profit_plus_10pct():
+    client = FakeClient(positions=[_pos("T@MISX", 4, 100.0, 102.0, 8.0)])
+    control_positions.trail_longs(client)
+    assert client.placed[0]["tp"] == 110.0  # +10% от входа
+
+
+def test_place_stops_does_not_duplicate_existing_take_profit():
+    """SL доливается без TP, если тейк уже стоит отдельной заявкой на весь объём."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 0, 0, tp=110.0, tp_qty=40)],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["sl"] == 94.525
+    assert client.placed[0]["tp"] is None
+
+
+def test_take_profit_placed_when_missing():
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5)],
+    )
+    control_positions.place_take_profits(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["sl"] is None
+    assert client.placed[0]["tp"] == 110.0
+    assert client.placed[0]["quantity"] == 40
+
+
+def test_take_profit_tops_up_partial_coverage():
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5, tp=110.0, tp_qty=30)],
+    )
+    control_positions.place_take_profits(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["quantity"] == 10
+    assert client.placed[0]["tp"] == 110.0
+
+
+def test_take_profit_not_duplicated():
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5, tp=110.0)],
+    )
+    control_positions.place_take_profits(client)
+    assert client.placed == []
+
+
+def test_take_profit_skipped_when_price_above_target():
+    """Цена уже выше +10% — тейк не ставим, прибыль ведёт трейлинг."""
+    client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 115.0, 600.0)])
+    control_positions.place_take_profits(client)
+    assert client.placed == []
 
 
 def test_trail_profit_above_3_uses_aggressive_stop():

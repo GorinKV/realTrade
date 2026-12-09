@@ -25,6 +25,7 @@ def _row(**kw):
         "NUMTRADES": 2000,
         "LOTSIZE": 1,
         "TRADINGSTATUS": "T",
+        "SECTYPE": "1",
     }
     row.update(kw)
     return row
@@ -114,10 +115,17 @@ def test_pullback_density_zone_is_near_price(monkeypatch):
     assert screener._pullback_density(row, stats) == 99.95
 
 
+def test_is_fund_detects_etf_and_pif():
+    assert screener.is_fund({"SECTYPE": "J", "SHORTNAME": "LQDT ETF"})
+    assert screener.is_fund({"SECTYPE": "1", "SHORTNAME": "БПИФ Ликвидность"})
+    assert not screener.is_fund({"SECTYPE": "1", "SHORTNAME": "Сбербанк"})
+
+
 def test_screen_bounce_setup_from_density(monkeypatch):
     monkeypatch.setattr(screener, "_pullback_density", lambda row, stats: 100.0)
     universe = [
-        _row(SECID="BOUN", LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, LOW=99.5, VALTODAY_RUR=500_000_000.0),
+        _row(SECID="BOUN", LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, LOW=99.5,
+             VALTODAY_RUR=500_000_000.0, SECTYPE="J"),
     ]
     history = {
         "BOUN": [
@@ -140,6 +148,7 @@ def test_screen_bounce_setup_from_density(monkeypatch):
     assert cand["plan"]["stop"] < 100.0          # стоп под плотностью
     assert cand["plan"]["entry"] > 100.0         # вход чуть выше плотности
     assert cand["plan"]["entry"] > cand["plan"]["stop"]
+    assert cand["is_fund"] is True               # SECTYPE=J -> фонд
 
 
 def test_size_position_respects_risk_and_cash():
@@ -160,7 +169,7 @@ def test_trade_plan_geometry_and_cost_gate():
     assert plan["rr"] > 1.5
     assert plan["cost_ok"] is True
 
-    low_vol = screener.trade_plan(_row(LAST=100.0), _stats(atr_pct=0.2), equity=100_000, cash=100_000)
+    low_vol = screener.trade_plan(_row(LAST=100.0), _stats(atr_pct=0.05), equity=100_000, cash=100_000)
     assert low_vol["cost_ok"] is False
 
 

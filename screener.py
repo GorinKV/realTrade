@@ -20,7 +20,9 @@
   цель  = вход + 2.5*ATR;
   размер = риск 0.5% equity / (вход − стоп), кратно лоту и в пределах кэша.
 
-Комиссия: 0.3%/сторона => 0.6% на круг. Кандидаты с целью < 1.5% отбрасываются.
+Комиссия Finam (проверено по брокерскому отчёту): 0,065%/сторона
+(0,035% брокер + 0,03% урегулирование) + ~0,01% биржевой сбор ≈ **0,075%/сторона**,
+0,15% на круг. Кандидаты с целью меньше 1,5-кратной стоимости круга отбрасываются.
 
 Сетап «bounce» (отскок от плотности): pullback-в зоне (цена у SMA*0,99,
 позиция в дневном диапазоне) + плотный бид-уровень в стакане T-Invest
@@ -50,7 +52,7 @@ DEFAULTS: dict[str, float] = {
     "min_price": 1.0,
     "min_atr_pct": 0.8,               # иначе цель не отбивает комиссию
     "risk_pct": 0.5,                  # риск на сделку, % equity
-    "commission_pct": 0.3,            # за сторону
+    "commission_pct": 0.075,           # за сторону (проверено по отчёту Finam)
 }
 
 
@@ -281,6 +283,14 @@ BOUNCE_MIN_RISK_ATR = 0.3   # но не ближе 0.3 ATR: иначе R:R и р
 DENSITY_ZONE_FRAC = 0.002   # «плотность у цены» — ±0.2% (было ±20% — опечатка)
 
 
+def is_fund(row: dict) -> bool:
+    """Фонд (БПИФ/ETF): MOEX SECTYPE='J' либо явная пометка в названии."""
+    if str(row.get("SECTYPE") or "").upper() == "J":
+        return True
+    name = f"{row.get('SHORTNAME') or ''} {row.get('SECNAME') or ''}".upper()
+    return "ETF" in name or "БПИФ" in name or "ПИФ" in name
+
+
 def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None, setup: str | None = None, density: float | None = None) -> dict:
     cfg = {**DEFAULTS, **(cfg or {})}
     last = _f(row.get("LAST")) or 0.0
@@ -416,6 +426,7 @@ def screen(
                 "bid": _f(row.get("BID")),
                 "ask": _f(row.get("OFFER")),
                 "lotsize": int(_f(row.get("LOTSIZE"), 1) or 1),
+                "is_fund": is_fund(row),
                 "plan": plan,
             }
         )

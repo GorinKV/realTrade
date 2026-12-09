@@ -242,7 +242,7 @@ def render_telegram(result: dict, port_lines: list[str], portfolio: dict, trade_
             f"   вход {p['entry']:.4g} / стоп {p['stop']:.4g} / цель {p['target']:.4g} "
             f"(R:R {p['rr']:.1f}, {p['lots']} лот)"
         )
-    parts += ["", "<i>Риск 0.5% equity; комиссия 0.3%/сторона учтена.</i>"]
+    parts += ["", "<i>Риск 0.5% equity; комиссия 0,075%/сторона учтена.</i>"]
     return "\n".join(parts)
 
 
