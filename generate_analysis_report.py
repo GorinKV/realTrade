@@ -271,6 +271,33 @@ def main() -> int:
         print(trade_text)
 
     report = render(result, port_lines, portfolio, trade_text)
+    # Команда владельца (Telegram): фьючерсы — тикеры в формате @RTSX, без данных — выкидываем
+    futures_candidates = (
+        ("BRF7@RTSX", "Фьючерс: нефть Brent (BR-1.27)"),
+        ("NGZ6@RTSX", "Фьючерс: природный газ (NG-12.26)"),
+        ("GNZ6@RTSX", "Фьючерс: золото (GOLDM-12.26)"),
+        ("SVZ6@RTSX", "Фьючерс: серебро (SI/SILV-12.26)"),
+        ("RTSI@RTSX", "Индекс РФ (RTS)"),
+    )
+    futures_lines = [
+        "",
+        "## Фьючерсы",
+        "",
+        "| Тикер | Название | Цена | Δ днём | Объём |",
+        "|---|---|---|---|---|",
+    ]
+    for sym, label in futures_candidates:
+        try:
+            q = client.quote(sym) or {}
+            last = num(q.get("last"))
+            if last is None:
+                continue  # тикер не отдает котировку — выкидываем из отчёта
+            chg = num(q.get("change"))
+            vol = num(q.get("volume"))
+            futures_lines.append(f"| {sym} | {label} | {last} | {chg} | {vol} |")
+        except Exception:  # noqa: BLE001 - тикер без данных не попадает в отчёт
+            continue
+    report = report.rstrip("\n") + "\n" + "\n".join(futures_lines) + "\n"
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "analysis_latest.md").write_text(report, encoding="utf-8")
     with (OUT / "analysis_log.txt").open("a", encoding="utf-8") as fh:
