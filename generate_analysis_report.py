@@ -277,6 +277,7 @@ def main() -> int:
         ("NGZ6@RTSX", "Фьючерс: природный газ (NG-12.26)"),
         ("GNZ6@RTSX", "Фьючерс: золото (GOLDM-12.26)"),
         ("SVZ6@RTSX", "Фьючерс: серебро (SI/SILV-12.26)"),
+        ("SIZ6@RTSX", "Фьючерс: Si-12.26 (USD/RUB)"),
         ("RTSI@RTSX", "Индекс РФ (RTS)"),
     )
     futures_lines = [
