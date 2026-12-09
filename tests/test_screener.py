@@ -87,11 +87,31 @@ def test_trade_plan_bounce_geometry():
     row = _row(LAST=100.5, HIGH=101.0, LOW=99.5, LASTTOPREVPRICE=1.0)
     plan = screener.trade_plan(row, _stats(sma=95.0, atr_pct=3.0), equity=100_000, cash=100_000, setup="bounce", density=100.0)
     assert plan["setup"] == "bounce"
-    assert plan["stop"] == pytest.approx(100.0)  # стоп у плотности
-    assert plan["entry"] > plan["stop"]  # вход чуть выше плотности (пара пунктов)
+    assert plan["entry"] > 100.0          # вход чуть выше плотности
+    assert plan["stop"] < 100.0           # стоп под плотностью, а не на ней
+    assert plan["entry"] - plan["stop"] >= plan["entry"] * 0.002 - 1e-6
     assert plan["target"] > plan["entry"]
-    assert plan["rr"] > 1.5
+    assert 1.5 < plan["rr"] < 10
     assert plan["cost_ok"] is True
+
+
+def test_pullback_density_zone_is_near_price(monkeypatch):
+    """Бид в 20% от цены — не «плотность у цены» (раньше зона была ±20%)."""
+    import marketdata
+
+    ob = {"bids": [{"price": 99.95, "quantity": 10},
+                   {"price": 80.0, "quantity": 100}], "asks": []}
+    monkeypatch.setattr(marketdata, "orderbook", lambda *a, **k: ob)
+    row = _row(LAST=100.0, LOW=98.0, HIGH=105.0, LASTTOPREVPRICE=2.0)
+    stats = _stats(sma=99.0, atr_pct=2.0)
+    # 91% объёма в далёком биде: у цены плотности нет
+    assert screener._pullback_density(row, stats) is None
+
+    ob["bids"] = [{"price": 99.95, "quantity": 40},
+                  {"price": 80.0, "quantity": 100}]
+    monkeypatch.setattr(marketdata, "orderbook", lambda *a, **k: ob)
+    # 40% объёма у цены (в пределах ±0.2%) — плотность есть
+    assert screener._pullback_density(row, stats) == 99.95
 
 
 def test_screen_bounce_setup_from_density(monkeypatch):
@@ -117,7 +137,8 @@ def test_screen_bounce_setup_from_density(monkeypatch):
     assert "BOUN" in tickers
     cand = [c for c in result["candidates"] if c["ticker"] == "BOUN"][0]
     assert cand["plan"]["setup"] == "bounce"
-    assert cand["plan"]["stop"] == pytest.approx(100.0)
+    assert cand["plan"]["stop"] < 100.0          # стоп под плотностью
+    assert cand["plan"]["entry"] > 100.0         # вход чуть выше плотности
     assert cand["plan"]["entry"] > cand["plan"]["stop"]
 
 

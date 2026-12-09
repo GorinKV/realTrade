@@ -123,6 +123,11 @@ def tick(
 
     best = max(float(state.get("best") or 0.0), float(last))
     desired = next_stop(best, trail, step)
+    # best помнит исторический максимум: при откате расчётный стоп может
+    # оказаться выше текущей цены и исполниться мгновенно. Держим его
+    # строго под рынком (минимум на один шаг).
+    if step > 0:
+        desired = min(desired, round_step(last - step, step))
     current = find_sl_order(client.active_orders(), symbol)
     current_sl = num((current or {}).get("sltp_order", {}).get("sl_price"))
 

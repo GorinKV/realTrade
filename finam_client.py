@@ -52,6 +52,10 @@ ACTIVE_STATUSES = {
 
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 RETRY_ATTEMPTS = 3
+# Повторять можно только идемпотентные запросы. POST /orders и
+# POST /sltp-orders при потере ответа могли уже исполниться у брокера —
+# повтор отправил бы вторую заявку (двойная покупка / двойной стоп).
+RETRY_SAFE_METHODS = {"GET", "HEAD", "DELETE"}
 
 
 class FinamError(RuntimeError):
@@ -153,21 +157,32 @@ class FinamClient:
         return token
 
     def request(self, method: str, path: str, body: dict | None = None, *, auth: bool = True) -> Any:
-        """HTTP-запрос с повторами на сетевых сбоях/429/5xx и обновлением JWT на 401."""
+        """HTTP-запрос с повторами на сетевых сбоях/429/5xx и обновлением JWT на 401.
+
+        POST не повторяется: если ответ потерян, заявка могла уже уйти в биржу.
+        """
+        method = method.upper()
+        retry_safe = method in RETRY_SAFE_METHODS
         last: FinamError | None = None
         for attempt in range(RETRY_ATTEMPTS):
             token = self.authenticate() if auth else None
             try:
                 status, text = self._http(method, path, body, token)
             except FinamError as exc:
+                if not retry_safe:
+                    raise
                 last = exc
                 time.sleep(0.5 * (attempt + 1))
                 continue
             if status == 401 and auth and attempt == 0:
+                # 401 — заявка отклонена, повтор после обновления токена безопасен
                 self.authenticate(force=True)
                 continue
             if status in RETRY_STATUSES:
-                last = FinamError(status, _error_text(text))
+                err = FinamError(status, _error_text(text))
+                if not retry_safe:
+                    raise err
+                last = err
                 time.sleep(0.5 * (attempt + 1))
                 continue
             if status >= 400:

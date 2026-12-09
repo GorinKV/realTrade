@@ -263,7 +263,8 @@ def _pullback_density(row: dict, stats: dict) -> float | None:
     bids = ob.get("bids") or []
     if not bids:
         return None
-    near = [b for b in bids if abs(float(b.get("price") or 0) - last) <= max(0.05, last * 0.2)]
+    zone = max(0.05, last * DENSITY_ZONE_FRAC)
+    near = [b for b in bids if abs(float(b.get("price") or 0) - last) <= zone]
     if not near:
         return None
     total = sum(float(b.get("quantity") or 0) for b in bids)
@@ -275,6 +276,9 @@ def _pullback_density(row: dict, stats: dict) -> float | None:
 
 
 BOUNCE_ENTRY_FRAC = 0.0005  # вход «bounce» — на ~0.05% (пара пунктов) выше плотности
+BOUNCE_STOP_FRAC = 0.002    # стоп — на 0.2% НИЖЕ плотности, чтобы не срабатывал о неё
+BOUNCE_MIN_RISK_ATR = 0.3   # но не ближе 0.3 ATR: иначе R:R и размер позиции нереалистичны
+DENSITY_ZONE_FRAC = 0.002   # «плотность у цены» — ±0.2% (было ±20% — опечатка)
 
 
 def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None, setup: str | None = None, density: float | None = None) -> dict:
@@ -290,9 +294,11 @@ def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
         entry = high + 0.1 * atr
         stop = entry - 1.2 * atr
     elif setup == "bounce" and density is not None:
-        # отскок от плотности: стоп у плотности, вход чуть выше (пара пунктов)
-        stop = float(density)
-        entry = stop * (1.0 + BOUNCE_ENTRY_FRAC)
+        # отскок от плотности: вход чуть выше уровня, стоп — под ним,
+        # с запасом не меньше 0.3 ATR (иначе риск почти нулевой)
+        entry = float(density) * (1.0 + BOUNCE_ENTRY_FRAC)
+        risk = max(entry * BOUNCE_STOP_FRAC, BOUNCE_MIN_RISK_ATR * atr)
+        stop = entry - risk
     else:
         entry = last
         stop = entry - 1.2 * atr

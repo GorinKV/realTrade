@@ -1,6 +1,7 @@
 """Тесты трейлинг-стопа (без сети)."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import trailing
@@ -125,6 +126,18 @@ def test_tick_remembers_best_price_between_ticks(tmp_path):
     assert result["status"] == "hold"
     assert result["sl"] == 89.7
     assert result["best"] == 90.0
+
+
+def test_tick_stop_never_above_last_price(tmp_path):
+    """После отката от максимума расчётный стоп не ставится выше рынка."""
+    client = FakeClient(last=99.5)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"symbol": "BRZ6@RTSX", "best": 100.5}))
+    result = tick(client, "BRZ6@RTSX", 1, 0.3, step=0.01, state_file=state,
+                  log=lambda *_: None)
+    assert result["status"] == "moved"
+    assert result["sl"] < 99.5
+    assert client.placed[0]["sl"] == 99.49
 
 
 def test_tick_stops_when_position_closed(tmp_path):

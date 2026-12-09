@@ -60,6 +60,40 @@ def test_client_retries_network_error(monkeypatch):
     assert attempts["n"] == 3
 
 
+def test_post_not_retried_on_network_error(monkeypatch):
+    """POST /orders нельзя повторять: заявка могла уже уйти брокеру."""
+    attempts = {"n": 0}
+
+    def fake_http(self, method, path, body, token):
+        attempts["n"] += 1
+        raise FinamError(None, "network: ConnectionResetError")
+
+    monkeypatch.setattr(FinamClient, "authenticate", lambda self, force=False: "token")
+    monkeypatch.setattr(FinamClient, "_http", fake_http)
+    monkeypatch.setattr(finam_client.time, "sleep", lambda *_: None)
+    client = FinamClient(secret="x")
+    with pytest.raises(FinamError):
+        client.request("POST", "/accounts/950034/orders", {"symbol": "SBER@MISX"})
+    assert attempts["n"] == 1
+
+
+def test_post_not_retried_on_5xx(monkeypatch):
+    attempts = {"n": 0}
+
+    def fake_http(self, method, path, body, token):
+        attempts["n"] += 1
+        return 503, json.dumps({"message": "service unavailable"})
+
+    monkeypatch.setattr(FinamClient, "authenticate", lambda self, force=False: "token")
+    monkeypatch.setattr(FinamClient, "_http", fake_http)
+    monkeypatch.setattr(finam_client.time, "sleep", lambda *_: None)
+    client = FinamClient(secret="x")
+    with pytest.raises(FinamError) as exc:
+        client.request("POST", "/accounts/950034/sltp-orders", {})
+    assert attempts["n"] == 1
+    assert exc.value.status == 503
+
+
 def test_client_reauths_on_401(monkeypatch):
     calls = {"auth": 0, "http": 0}
 

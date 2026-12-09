@@ -140,7 +140,7 @@ def card(p: dict) -> str:
 def ask() -> None:
     """Ждём Enter; без терминала (пайп) — отменяем, чтобы не отправить случайно."""
     try:
-        ask()
+        input()
     except EOFError:
         raise SystemExit("нет интерактивного ввода — заявка не отправлена") from None
 
