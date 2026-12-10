@@ -8,19 +8,23 @@
 Правила (от пользователя):
   - стопы ставятся на акциях (лонги);
   - проверка каждые 10 минут: вся ли позиция покрыта SL (доливаем недостающее);
-  - тейк-профит — +10% от средней цены входа (TP доливается, если его нет);
+  - тейк-профит — вход + 2.5 дневных ATR (ATR% из истории MOEX ISS);
+    TP доливается, если его нет, и переставляется, если уровень устарел;
   - при прибыли > 1% SL переносится в безубыток (вход);
   - далее каждый 1% прибыли стоп трейлится на 1% прибыли выше входа;
   - при прибыли > aggressive_from (3%) стоп ставится на aggressive_trail_frac (0.5%)
     от текущей цены — агрессивный трейлинг.
 """
+import screener
 from finam_client import FinamClient, norm_symbol, num
 from pretrade import load_config
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
 STOP_LOSS_FRAC = 0.005  # дистанция стоп-лосса от цены для unprotected лонгов
-TAKE_PROFIT_FRAC = 0.10  # тейк-профит: +10% от средней цены входа
+TAKE_PROFIT_ATR = 2.5  # тейк-профит: вход + 2.5 дневных ATR
+TP_REPLACE_TOLERANCE = 0.02  # TP переставляем, если уровень отличается больше чем на 2%
+_ATR_CACHE: dict[str, float] | None = None
 MOEX_INDEX = "RTSI@MISX"
 MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
 
@@ -70,12 +74,64 @@ def _sl_orders_by_symbol(orders) -> dict[str, list[dict]]:
     return out
 
 
-def _tp_target(entry: float | None, last: float | None) -> float | None:
-    """Тейк +10% от входа; если рынок уже выше цели — не ставим (работает трейлинг)."""
-    if not entry or entry <= 0 or not last:
+def _atr_pct_map() -> dict[str, float]:
+    """ATR% по бумагам из дневной истории MOEX ISS (кэш на процесс)."""
+    global _ATR_CACHE
+    if _ATR_CACHE is None:
+        try:
+            hist = screener.fetch_history()
+            _ATR_CACHE = {
+                sec: screener.day_stats(rows)["atr_pct"]
+                for sec, rows in hist.items()
+                if rows and screener.day_stats(rows)["atr_pct"]
+            }
+        except Exception as exc:  # noqa: BLE001
+            print(f"ATR: история MOEX недоступна ({exc}) — TP не переставляем")
+            _ATR_CACHE = {}
+    return _ATR_CACHE
+
+
+def atr_pct_for(symbol: str) -> float | None:
+    """Дневной ATR% бумаги по её тикеру; None, если данных нет."""
+    sec = (symbol or "").split("@")[0].upper()
+    if not sec:
         return None
-    tp = round(entry * (1.0 + TAKE_PROFIT_FRAC), 4)
+    return _atr_pct_map().get(sec)
+
+
+def _tp_target(entry: float | None, last: float | None, symbol: str | None = None) -> float | None:
+    """Тейк = вход + 2.5 ATR; если ATR нет или рынок уже выше цели — не ставим."""
+    if not entry or entry <= 0 or not last or not symbol:
+        return None
+    atr_pct = atr_pct_for(symbol)
+    if not atr_pct:
+        return None
+    tp = round(entry * (1.0 + TAKE_PROFIT_ATR * atr_pct / 100.0), 4)
     return tp if tp > last * 1.001 else None
+
+
+def _place_protection(c: FinamClient, sym: str, qty: int, last: float,
+                      sl_price: float | None, tp_price: float | None,
+                      comment: str) -> bool:
+    """Ставит SL+TP на qty, перебирая округления цен под шаг тикера."""
+    last_exc: Exception | None = None
+    sl_cands = ([None] if not sl_price
+                else (_ladder(sl_price, last) or [sl_price]))
+    tp_cands = ([None] if not tp_price
+                else (_tp_ladder(tp_price, last) or [tp_price]))
+    for cand_tp in tp_cands:
+        for cand_sl in sl_cands:
+            try:
+                c.place_sltp(sym, "SIDE_SELL", qty, sl_price=cand_sl,
+                             tp_price=cand_tp, comment=comment)
+                sl_note = f"SL {cand_sl:.4f}" if cand_sl else "SL —"
+                tp_note = f"TP {cand_tp:.4f}" if cand_tp else "TP —"
+                print(f"{sym}: {sl_note} / {tp_note} на {qty} шт ({comment})")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+    print(f"{sym}: не удалось выставить защиту: {last_exc}")
+    return False
 
 
 def _ladder(price: float, last: float) -> list[float]:
@@ -135,28 +191,17 @@ def trail_longs(c: FinamClient) -> None:
         cur_sl = max((o["sl"] for o in active_sl), default=0.0)
         if covered == int(qty) and cur_sl >= target_sl - 0.001:
             continue
-        tp_target = _tp_target(entry, last)
+        tp_target = _tp_target(entry, last, sym)
         # Если объём защиты не совпадает с позицией (несколько SL или частичный
         # стоп) — консолидируем: снимаем всё и ставим один SL+TP на весь объём.
         old = [o for o in sl_orders if o["sl"] > 0 or o["tp"] > 0]
         for o in old:
             if o.get("order_id"):
                 c.cancel_order(o["order_id"])
-        ladder = _ladder(target_sl, last)
-        placed = False
-        last_exc: Exception | None = None
-        comment = f"trail aggressive (прибыль > {aggressive_from}%)" if profit_pct > aggressive_from else "trail 1%/1%"
-        for cand in ladder:
-            try:
-                c.place_sltp(sym, "SIDE_SELL", int(qty), sl_price=cand, tp_price=tp_target, comment=comment)
-                tp_note = f" / TP {tp_target:.4f}" if tp_target else ""
-                print(f"{sym}: SL {cand:.4f}{tp_note} (PnL +{profit_pct:.2f}%)")
-                placed = True
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-        if not placed:
-            print(f"{sym}: не удалось выставить SL {target_sl}: {last_exc}")
+        comment = (f"trail aggressive (прибыль > {aggressive_from}%)"
+                   if profit_pct > aggressive_from else "trail 1%/1%")
+        if not _place_protection(c, sym, int(qty), last, target_sl, tp_target,
+                                 f"{comment}, PnL +{profit_pct:.2f}%"):
             for o in old:
                 try:
                     c.place_sltp(sym, "SIDE_SELL", o["qty"],
@@ -195,29 +240,22 @@ def place_stops_for_unprotected(c: FinamClient) -> None:
         target_sl = round(min(entry or last, last) * (1.0 - STOP_LOSS_FRAC), 4)
         if not target_sl or target_sl >= last:
             continue
-        tp_target = _tp_target(entry, last)
+        tp_target = _tp_target(entry, last, sym)
         covered_tp = sum(o["tp_qty"] for o in sl_map.get(sym, []) if o["tp"] > 0)
         if tp_target and covered_tp + missing > qty:
             tp_target = None  # тейк уже покрыт отдельной заявкой — не дублируем
-        ladder = _ladder(target_sl, last)
-        placed = False
-        last_exc: Exception | None = None
-        for cand in ladder:
-            try:
-                c.place_sltp(sym, "SIDE_SELL", missing, sl_price=cand, tp_price=tp_target,
-                             comment=f"stop loss (top-up {missing}/{qty} шт)")
-                tp_note = f" / TP {tp_target:.4f}" if tp_target else ""
-                print(f"{sym}: SL {cand:.4f}{tp_note} на {missing} шт (было защищено {covered}/{qty})")
-                placed = True
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-        if not placed:
-            print(f"{sym}: не удалось выставить SL {target_sl}: {last_exc}")
+        _place_protection(c, sym, missing, last, target_sl, tp_target,
+                          f"stop loss (top-up {missing}/{qty} шт, "
+                          f"было защищено {covered}/{qty})")
 
 
 def place_take_profits(c: FinamClient) -> None:
-    """Доливает TP +10% от входа, если позиция покрыта тейком не полностью."""
+    """Доливает TP = вход + 2.5 ATR и переставляет устаревший уровень.
+
+    Уровень считается устаревшим, если отличается от цели больше чем на
+    TP_REPLACE_TOLERANCE (например, старый TP +10% после перехода на ATR).
+    При перестановке SL сохраняется (берётся максимальный действующий).
+    """
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -228,30 +266,39 @@ def place_take_profits(c: FinamClient) -> None:
         last = num(p.get("current_price"))
         if not entry or not last:
             continue
-        tp_target = _tp_target(entry, last)
+        tp_target = _tp_target(entry, last, sym)
         if not tp_target:
-            # цена уже выше цели +10% — продажу ведёт трейлинг, TP не ставим
+            # цена уже выше цели или нет ATR — продажу ведёт трейлинг
             continue
-        covered = sum(o["tp_qty"] for o in sl_map.get(sym, []) if o["tp"] > 0)
-        if covered > qty:
-            print(f"{sym}: ⚠️ TP на {covered} шт при позиции {qty} — лишняя защита, проверьте дубли")
+        orders = sl_map.get(sym, [])
+        covered = sum(o["tp_qty"] for o in orders if o["tp"] > 0)
+        tp_cur = max((o["tp"] for o in orders if o["tp"] > 0), default=0.0)
+        stale = bool(tp_cur) and abs(tp_cur - tp_target) / tp_target > TP_REPLACE_TOLERANCE
+        if covered == 0:
+            _place_protection(c, sym, qty, last, None, tp_target,
+                              "take profit 2.5 ATR")
             continue
-        missing = qty - covered
-        if missing <= 0:
-            continue  # тейк уже полный
-        placed = False
-        last_exc: Exception | None = None
-        for cand in _tp_ladder(tp_target, last):
-            try:
-                c.place_sltp(sym, "SIDE_SELL", missing, tp_price=cand,
-                             comment=f"take profit +10% (top-up {missing}/{qty} шт)")
-                print(f"{sym}: TP {cand:.4f} на {missing} шт (было {covered}/{qty})")
-                placed = True
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-        if not placed:
-            print(f"{sym}: не удалось выставить TP {tp_target}: {last_exc}")
+        if covered == qty and not stale:
+            continue  # тейк полный и уровень актуальный
+        if 0 < covered < qty and not stale:
+            # уровень верный — доливаем только недостающее, SL не трогаем
+            if _place_protection(c, sym, qty - covered, last, None, tp_target,
+                                 f"take profit 2.5 ATR (top-up {qty - covered}/{qty} шт)"):
+                continue
+        # уровень устарел или покрытие не совпадает с позицией — переставляем всё
+        sl_cur = max((o["sl"] for o in orders if o["sl"] > 0), default=0.0)
+        old = [o for o in orders if (o["sl"] > 0 or o["tp"] > 0) and o.get("order_id")]
+        for o in old:
+            c.cancel_order(o["order_id"])
+        if not _place_protection(c, sym, qty, last, sl_cur or None, tp_target,
+                                 "take profit 2.5 ATR (re-place)"):
+            for o in old:
+                try:
+                    c.place_sltp(sym, "SIDE_SELL", o["qty"],
+                                 sl_price=o["sl"] or None, tp_price=o["tp"] or None,
+                                 comment="take profit (restore)")
+                except Exception as exc2:  # noqa: BLE001
+                    print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc2}")
 
 
 def main() -> None:

@@ -1,6 +1,8 @@
 """Тесты контроля позиций: трейлинг лонгов (без сети)."""
 from __future__ import annotations
 
+import pytest
+
 import control_positions
 
 
@@ -44,6 +46,12 @@ class FakeClient:
         }
         self.orders.append(order)
         return order
+
+
+@pytest.fixture(autouse=True)
+def _atr(monkeypatch):
+    """ATR 4% для тестового тикера: цель TP = вход + 2.5 ATR = +10%."""
+    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {"T": 4.0})
 
 
 def _pos(symbol, qty, entry, last, pnl):
@@ -116,10 +124,10 @@ def test_trail_consolidates_multiple_stops_into_one():
     assert client.placed[0]["sl"] == 103.48  # 104 * (1 - 0.005)
 
 
-def test_trail_sets_take_profit_plus_10pct():
+def test_trail_sets_take_profit_at_2_5_atr():
     client = FakeClient(positions=[_pos("T@MISX", 4, 100.0, 102.0, 8.0)])
     control_positions.trail_longs(client)
-    assert client.placed[0]["tp"] == 110.0  # +10% от входа
+    assert client.placed[0]["tp"] == 110.0  # 100 * (1 + 2.5 * 4%) 
 
 
 def test_place_stops_does_not_duplicate_existing_take_profit():
@@ -167,8 +175,32 @@ def test_take_profit_not_duplicated():
 
 
 def test_take_profit_skipped_when_price_above_target():
-    """Цена уже выше +10% — тейк не ставим, прибыль ведёт трейлинг."""
+    """Цена уже выше цели 2.5 ATR — тейк не ставим, прибыль ведёт трейлинг."""
     client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 115.0, 600.0)])
+    control_positions.place_take_profits(client)
+    assert client.placed == []
+
+
+def test_take_profit_moves_from_stale_level():
+    """Старый TP +10% (105 при цели 110) — переставляется на уровень 2.5 ATR, SL сохраняется."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5, tp=105.0, tp_qty=40)],
+    )
+    control_positions.place_take_profits(client)
+    assert client.canceled == ["sl1"]
+    assert client.placed[-1]["quantity"] == 40
+    assert client.placed[-1]["tp"] == 110.0
+    assert client.placed[-1]["sl"] == 94.5
+
+
+def test_take_profit_skipped_without_atr(monkeypatch):
+    """Нет ATR (например, фьючерс) — TP не выставляем, SL не трогаем."""
+    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {})
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5)],
+    )
     control_positions.place_take_profits(client)
     assert client.placed == []
 
@@ -188,7 +220,7 @@ def test_trail_profit_between_1_and_3_uses_classic():
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
     assert client.placed[0]["sl"] == 101.0
-    assert client.placed[0]["comment"] == "trail 1%/1%"
+    assert client.placed[0]["comment"].startswith("trail 1%/1%")
 
 
 def test_trail_profit_below_1_no_placement():
