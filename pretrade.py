@@ -42,7 +42,7 @@ DEFAULT_CONFIG: dict = {
     "risk_pct": 0.5,
     "quote_max_age_sec": 300,
     "allow_market_orders": True,
-    "session": {"start": "10:00", "end": "18:40", "evening_start": "19:00", "evening_end": "23:50"},
+    "session": {"start": "07:15", "end": "18:40", "evening_start": "19:00", "evening_end": "23:50"},
 }
 
 
@@ -109,7 +109,7 @@ def _in_session(now: datetime, cfg: dict) -> tuple[bool, str]:
         except (ValueError, AttributeError):
             return fallback
 
-    start = parse(session.get("start", "10:00"), 600)
+    start = parse(session.get("start", "07:15"), 435)
     end = parse(session.get("end", "18:40"), 1120)
     ev_start = parse(session.get("evening_start", "19:00"), 1140)
     ev_end = parse(session.get("evening_end", "23:50"), 1430)

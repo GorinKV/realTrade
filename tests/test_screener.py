@@ -51,10 +51,10 @@ def test_pos_in_range_bounds():
 
 
 def test_session_fraction_main_session():
-    assert screener.session_fraction(datetime(2026, 11, 24, 10, 0, tzinfo=MSK)) == 0.05
+    assert screener.session_fraction(datetime(2026, 11, 24, 7, 15, tzinfo=MSK)) == 0.05
     assert screener.session_fraction(datetime(2026, 11, 24, 18, 40, tzinfo=MSK)) == 1.0
-    mid = screener.session_fraction(datetime(2026, 11, 24, 14, 20, tzinfo=MSK))
-    assert 0.45 < mid < 0.55
+    mid = screener.session_fraction(datetime(2026, 11, 24, 12, 58, tzinfo=MSK))
+    assert 0.48 < mid < 0.52
 
 
 def test_score_rewards_relative_volume():

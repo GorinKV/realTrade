@@ -158,11 +158,13 @@ def test_preflight_sltp_bad_geometry():
 
 def test_session_window():
     cfg = pretrade.load_config()
+    morning, _ = pretrade._in_session(datetime(2026, 11, 24, 7, 20, tzinfo=MSK), cfg)
+    before_open, _ = pretrade._in_session(datetime(2026, 11, 24, 7, 10, tzinfo=MSK), cfg)
     inside, _ = pretrade._in_session(datetime(2026, 11, 24, 12, 0, tzinfo=MSK), cfg)
     evening, _ = pretrade._in_session(datetime(2026, 11, 24, 20, 0, tzinfo=MSK), cfg)
     night, _ = pretrade._in_session(datetime(2026, 11, 24, 3, 0, tzinfo=MSK), cfg)
     weekend, weekend_note = pretrade._in_session(datetime(2026, 11, 28, 12, 0, tzinfo=MSK), cfg)
-    assert inside and evening and not night
+    assert morning and inside and evening and not night and not before_open
     assert not weekend and "выходной" in weekend_note
 
 

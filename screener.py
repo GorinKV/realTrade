@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo
 
 ISS = "https://iss.moex.com/iss"
 MSK = ZoneInfo("Europe/Moscow")
-SESSION_START = (10, 0)
+SESSION_START = (7, 15)  # окно торговли с утренней сессии MOEX
 SESSION_END = (18, 40)
 
 DEFAULTS: dict[str, float] = {
@@ -146,7 +146,7 @@ def day_stats(rows: list[dict], lookback: int = 14) -> dict:
 
 
 def session_fraction(now: datetime | None = None) -> float:
-    """Доля основной сессии (10:00–18:40 MSK), прошедшая к моменту now."""
+    """Доля торгового окна (07:15–18:40 MSK), прошедшая к моменту now."""
     now = (now or datetime.now(MSK)).astimezone(MSK)
     start = now.replace(hour=SESSION_START[0], minute=SESSION_START[1], second=0, microsecond=0)
     end = now.replace(hour=SESSION_END[0], minute=SESSION_END[1], second=0, microsecond=0)
