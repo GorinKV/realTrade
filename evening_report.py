@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Вечерний отчёт по счёту Finam: открытые и закрытые позиции с числом дней.
+"""Отчёт по счёту Finam (утро/вечер): открытые и закрытые позиции с числом дней.
 
 Считает «дней в позиции» по фактическим сделкам брокера (FIFO):
   * для открытой позиции — от самой ранней ещё не закрытой покупки;
   * для закрытой — средневзвешенное число дней между покупкой и продажей.
 
 Запуск: python evening_report.py [--no-telegram] [--days 120]
+Расписание: 06:50 (итоги предыдущего дня) и 19:00 (итоги текущего).
 Результат: /opt/app/scripts/analysis/evening_latest.md + Telegram.
 """
 from __future__ import annotations
@@ -15,7 +16,7 @@ import json
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -148,6 +149,11 @@ def _aggregate_closed(closed: list[dict], day: datetime) -> dict[str, dict]:
     return out
 
 
+def closed_day_for(now: datetime) -> "date":
+    """Утренний прогон (до 07:00) показывает закрытые сделки предыдущего дня."""
+    return (now - timedelta(days=1)).date() if now.hour < 7 else now.date()
+
+
 def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
     acc = client.account()
     equity = num(acc.get("equity"), 0.0) or 0.0
@@ -168,21 +174,32 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
 
     trades = fetch_trades(client, days=days)
     open_lots, closed = match_fifo(trades)
+    now = datetime.now(MSK)
     for p in positions:
         lots = [lot for lot in open_lots.get(p["symbol"], []) if lot.qty > 1e-9 and lot.ts]
         if lots:
             first = min(lot.ts for lot in lots)
-            p["days"] = (datetime.now(MSK).date() - first.date()).days
+            p["days"] = (now.date() - first.date()).days
 
-    closed_today = _aggregate_closed(closed, datetime.now(MSK))
+    closed_day = closed_day_for(now)
+    closed_today = _aggregate_closed(
+        closed, datetime.combine(closed_day, datetime.min.time(), tzinfo=MSK)
+    )
     realized = sum(d["pnl"] for d in closed_today.values() if d["has_pnl"])
     turnover = sum(d["buy_sum"] + d["sell_sum"] for d in closed_today.values())
     commission_pct = float(load_config().get("commission_pct") or 0.075)
     commission = turnover * commission_pct / 100.0
     unrealized = sum(p["pnl"] for p in positions)
 
+    if closed_day == now.date():
+        closed_label = "Закрытые за день"
+    else:
+        closed_label = f"Закрытые за {closed_day.strftime('%d.%m')}"
     return {
-        "generated_at": datetime.now(MSK).strftime("%Y-%m-%d %H:%M MSK"),
+        "generated_at": now.strftime("%Y-%m-%d %H:%M MSK"),
+        "title": "Утренний отчёт" if now.hour < 7 else "Вечерний отчёт",
+        "title_icon": "☀️" if now.hour < 7 else "🌙",
+        "closed_label": closed_label,
         "cash": cash,
         "equity": equity,
         "positions": positions,
@@ -193,15 +210,19 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
     }
 
 
+def _money(value: float) -> str:
+    return f"{value:,.2f}".replace(",", " ")
+
+
 def _days(value: float | None) -> str:
     return "—" if value is None else str(int(round(value)))
 
 
 def render_markdown(r: dict) -> str:
     lines = [
-        f"## Вечерний отчёт {r['generated_at']}",
+        f"## {r['title_icon']} {r['title']} {r['generated_at']}",
         "",
-        f"Портфель Finam 950034: equity {r['equity']:,.2f} ₽, кэш {r['cash']:,.2f} ₽".replace(",", " "),
+        f"Портфель Finam 950034: equity {_money(r['equity'])} ₽, кэш {_money(r['cash'])} ₽",
         "",
         f"### Открытые позиции ({len(r['positions'])})",
         "",
@@ -218,7 +239,7 @@ def render_markdown(r: dict) -> str:
 
     lines += [
         "",
-        f"### Закрытые за день ({len(r['closed'])})",
+        f"### {r['closed_label']} ({len(r['closed'])})",
         "",
         "| Тикер | Кол-во | Вход | Выход | Результат ₽ | Дней в позиции |",
         "|---|---:|---:|---:|---:|---:|",
@@ -244,9 +265,9 @@ def render_markdown(r: dict) -> str:
 
 def render_telegram(r: dict) -> str:
     parts = [
-        f"🌙 <b>Вечерний отчёт {r['generated_at'].split(' ')[0]}</b>",
+        f"{r['title_icon']} <b>{r['title']} {r['generated_at'].split(' ')[0]}</b>",
         "",
-        f"Портфель Finam 950034: equity <b>{r['equity']:,.2f} ₽</b>, кэш <b>{r['cash']:,.2f} ₽</b>".replace(",", " "),
+        f"Портфель Finam 950034: equity <b>{_money(r['equity'])} ₽</b>, кэш <b>{_money(r['cash'])} ₽</b>",
         "",
         f"<b>Открытые позиции ({len(r['positions'])})</b>",
     ]
@@ -258,7 +279,7 @@ def render_telegram(r: dict) -> str:
     if not r["positions"]:
         parts.append("• позиций нет")
 
-    parts += ["", f"<b>Закрытые за день ({len(r['closed'])})</b>"]
+    parts += ["", f"<b>{r['closed_label']} ({len(r['closed'])})</b>"]
     for c in r["closed"]:
         buy = f"{c['avg_buy']:.2f}" if c["avg_buy"] is not None else "?"
         pnl = f"{c['pnl']:+.2f} ₽" if c["has_pnl"] else "—"
