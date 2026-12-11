@@ -134,7 +134,7 @@ def deposit_load_pct(account: dict, futures_margin: float = 0.0) -> tuple[float,
     invested = 0.0
     futures_notional = 0.0
     for p in account.get("positions") or []:
-        qty = num(p.get("quantity"), 0.0) or 0.0
+        qty = abs(num(p.get("quantity"), 0.0) or 0.0)  # шорт нагружает депозит так же, как лонг
         price = num(p.get("current_price")) or num(p.get("average_price")) or 0.0
         if is_futures(p.get("symbol")):
             futures_notional += qty * price

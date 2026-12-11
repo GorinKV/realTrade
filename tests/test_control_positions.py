@@ -31,13 +31,14 @@ class FakeClient:
         return {"order_id": order_id, "status": "ORDER_STATUS_DISABLED"}
 
     def place_sltp(self, symbol, side, quantity, *, sl_price=None, tp_price=None, comment="", **kw):
-        self.placed.append({"symbol": symbol, "quantity": quantity, "sl": sl_price,
+        self.placed.append({"symbol": symbol, "side": side, "quantity": quantity, "sl": sl_price,
                             "tp": tp_price, "comment": comment})
         order = {
             "order_id": f"new{len(self.placed)}",
             "status": "ORDER_STATUS_WATCHING",
             "sltp_order": {
                 "symbol": symbol,
+                "side": side,
                 "quantity_sl": {"value": str(quantity if sl_price is not None else 0)},
                 "sl_price": {"value": str(sl_price or 0)},
                 "quantity_tp": {"value": str(quantity if tp_price is not None else 0)},
@@ -64,12 +65,13 @@ def _pos(symbol, qty, entry, last, pnl):
     }
 
 
-def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None):
+def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None, side="SIDE_SELL"):
     return {
         "order_id": oid,
         "status": "ORDER_STATUS_WATCHING",
         "sltp_order": {
             "symbol": symbol,
+            "side": side,
             "quantity_sl": {"value": str(qty)},
             "sl_price": {"value": str(sl)},
             "quantity_tp": {"value": str(tp_qty if tp_qty is not None else (qty if tp else 0))},
@@ -260,3 +262,68 @@ def test_trail_not_tightened_when_moex_index_rises():
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
     assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.005)
+
+
+# -- шорты: те же права, что у лонгов -----------------------------------------
+
+def test_place_stops_for_short_uses_buy_above_entry():
+    """Шорт без стопа: BUY-стоп выше входа (100 * 1.005), на весь объём."""
+    client = FakeClient(positions=[_pos("T@MISX", -40, 100.0, 95.0, 200.0)])
+    control_positions.place_stops_for_unprotected(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["side"] == "SIDE_BUY"
+    assert client.placed[0]["quantity"] == 40
+    assert client.placed[0]["sl"] == 100.5
+
+
+def test_place_stops_short_cancels_wrong_side_protection():
+    """SELL-стоп на шорте не защищает, а увеличил бы позицию — снимаем и ставим BUY."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", -40, 100.0, 95.0, 200.0)],
+        orders=[_sl_order("T@MISX", 40, 90.0, "wrong", side="SIDE_SELL")],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert client.canceled == ["wrong"]
+    assert client.placed[0]["side"] == "SIDE_BUY"
+
+
+def test_place_stops_short_skips_full_coverage():
+    client = FakeClient(
+        positions=[_pos("T@MISX", -40, 100.0, 95.0, 200.0)],
+        orders=[_sl_order("T@MISX", 40, 100.5, side="SIDE_BUY")],
+    )
+    control_positions.place_stops_for_unprotected(client)
+    assert client.placed == []
+
+
+def test_trail_short_tightens_stop_downward():
+    """Шорт в прибыли > 3%: стоп подтягивается вниз (0.5% над ценой), сторона BUY."""
+    client = FakeClient(positions=[_pos("T@MISX", -4, 100.0, 96.0, 16.0)])
+    control_positions.trail_longs(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["side"] == "SIDE_BUY"
+    assert client.placed[0]["sl"] == round(96.0 * 1.005, 4)
+
+
+def test_trail_short_does_not_loosen_existing_stop():
+    """Действующий стоп уже ниже цели — не двигаем вверх (шорт не ослабляем)."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", -4, 100.0, 96.0, 16.0)],
+        orders=[_sl_order("T@MISX", 4, 96.2, side="SIDE_BUY")],
+    )
+    control_positions.trail_longs(client)
+    assert client.placed == []
+    assert client.canceled == []
+
+
+def test_take_profit_short_below_entry():
+    """Шорт: цель = вход − 2.5 ATR = 90, сторона BUY."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", -40, 100.0, 95.0, 200.0)],
+        orders=[_sl_order("T@MISX", 40, 100.5, side="SIDE_BUY")],
+    )
+    control_positions.place_take_profits(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["side"] == "SIDE_BUY"
+    assert client.placed[0]["tp"] == 90.0
+    assert client.placed[0]["sl"] is None

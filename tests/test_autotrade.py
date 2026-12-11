@@ -55,6 +55,21 @@ def test_deposit_load_uses_positions_and_margin():
     assert detail["invested"] == 100000
 
 
+def test_deposit_load_counts_short_like_long():
+    # Шорт нагружает депозит так же, как лонг: минус в количестве не уменьшает нагрузку.
+    account = {
+        "equity": {"value": "100000"},
+        "positions": [
+            {"symbol": "T@MISX", "quantity": {"value": "-1000"},
+             "current_price": {"value": "100"}},
+        ],
+        "portfolio_mc": {"initial_margin": {"value": "0"}},
+    }
+    pct, detail = deposit_load_pct(account)
+    assert pct == 100.0
+    assert detail["invested"] == 100000
+
+
 def test_deposit_load_ignores_futures():
     # Фьючерсы не входят в нагрузку: номинал исключён, ГО вычтено из маржи.
     account = {
