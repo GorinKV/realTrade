@@ -21,7 +21,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import futures_rules
 from finam_client import FinamClient, book_summary, norm_symbol, num
+from futures_rules import stop_points as futures_stop_points
 from pretrade import load_config, preflight, preflight_sltp
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -298,6 +300,30 @@ def monitor_bounce_order(client: FinamClient, symbol: str, density: float, order
     return {"status": "timeout", "order_status": "ORDER_STATUS_NEW"}
 
 
+def protection_levels(client: FinamClient, symbol: str, entry: float, plan: dict,
+                      trades_cfg: dict) -> tuple[float | None, float | None, dict, dict]:
+    """SL/TP для только что открытой позиции.
+
+    Акции — уровни из плана (ATR). Фьючерсы — правило владельца: SL в пунктах
+    контракта, TP = 1.5 × SL. Возвращает (SL, TP, план, дополнительные поля).
+    """
+    sl, tp = plan.get("stop"), plan.get("target")
+    extra: dict = {}
+    if not is_futures(symbol):
+        return sl, tp, plan, extra
+    pts = futures_stop_points(trades_cfg, symbol)
+    if not pts:
+        return None, None, plan, {
+            "sltp": {"error": f"для фьючерса {symbol} нет правила стопов в trade_config"},
+        }
+    tick = futures_rules.tick_size(client.asset(symbol))
+    sl, tp = futures_rules.levels(entry, pts)
+    sl, tp = futures_rules.align(sl, tick), futures_rules.align(tp, tick)
+    plan = {**plan, "stop": sl, "target": tp, "futures_points": pts}
+    extra["futures_stop_points"] = pts
+    return sl, tp, plan, extra
+
+
 def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = None) -> dict:
     """Купить лучшего кандидата на size_pct_of_equity % депозита; затем SL/TP."""
     lotsize = int(cand.get("lotsize") or 1)
@@ -370,7 +396,8 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
     }
 
     if filled and cfg.get("with_protection", True):
-        sl, tp = plan.get("stop"), plan.get("target")
+        sl, tp, plan, extra = protection_levels(client, symbol, price, plan, trades_cfg)
+        result.update(extra)
         if sl and tp:
             sverdict = preflight_sltp(client, symbol, quantity, sl_price=sl, tp_price=tp, now=now)
             if sverdict.ok:
@@ -378,7 +405,7 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
                 result["sltp"] = {"order_id": sltp.get("order_id"), "status": sltp.get("status"), "sl": sl, "tp": tp}
             else:
                 result["sltp"] = {"error": [c.detail for c in sverdict.failures]}
-        else:
+        elif "sltp" not in result:
             result["sltp"] = {"error": "в плане нет стопа/цели"}
     elif not filled:
         result["sltp"] = {"error": "заявка не исполнена — защиту выставить после фила"}

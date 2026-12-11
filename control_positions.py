@@ -18,6 +18,7 @@
 """
 import math
 
+import futures_rules
 import screener
 from finam_client import FinamClient, norm_symbol, num
 from pretrade import load_config
@@ -34,6 +35,11 @@ SL_LIMIT_SLIPPAGE_FRAC = 0.05
 # Не переставляем стоп ради улучшения меньше 0.15%: иначе каждые 10 минут
 # отмена+новая заявка, разрывы в защите и десятки отклонённых заявок.
 TRAIL_MIN_IMPROVE_FRAC = 0.0015
+# Фьючерсы: правило вынесено в futures_rules (SL в пунктах контракта,
+# TP = 1.5 × SL, при прибыли в размер SL — безубыток и TP на 2R).
+FUTURES_TP_R = futures_rules.TP_R
+FUTURES_BE_R = futures_rules.BE_R
+FUTURES_TP_R_AFTER_BE = futures_rules.TP_R_AFTER_BE
 _ATR_CACHE: dict[str, float] | None = None
 MOEX_INDEX = "RTSI@MISX"
 MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
@@ -122,16 +128,11 @@ _TICK_CACHE: dict[str, float] = {}
 def _tick_size(c: FinamClient, sym: str) -> float:
     """Шаг цены бумаги: min_step * 10^-decimals (CNRU: 2, 1 -> 0.2)."""
     if sym not in _TICK_CACHE:
-        tick = 0.01
         try:
-            a = c.asset(sym) or {}
-            step = num(a.get("min_step"))
-            decimals = int(num(a.get("decimals")) or 2)
-            if step and step > 0:
-                tick = step / (10 ** decimals)
+            tick = futures_rules.tick_size(c.asset(sym))
         except Exception:  # noqa: BLE001 - без шага считаем 0.01
-            pass
-        _TICK_CACHE[sym] = tick
+            tick = 0.01
+        _TICK_CACHE[sym] = tick or 0.01
     return _TICK_CACHE[sym]
 
 
@@ -252,6 +253,94 @@ def _tp_ladder(price: float, last: float, side: str = "SIDE_SELL") -> list[float
     return out
 
 
+def _futures_points(cfg: dict, sym: str) -> float | None:
+    """Размер стопа по фьючерсу в пунктах цены (trade_config.futures_stops)."""
+    return futures_rules.stop_points(cfg, sym)
+
+
+def _align(price: float, tick: float) -> float:
+    """Округление цены до шага бумаги."""
+    return futures_rules.align(price, tick)
+
+
+def _trailed_by_script(cfg: dict, sym: str) -> bool:
+    """Фьючерс ведёт trailing.py (есть в trade_config.trailing) — не трогаем.
+
+    Иначе два менеджера будут спорить за одну позицию: trailing тянет стоп за
+    лучшей ценой и TP не ставит, а manage_futures ставит SL/TP от входа.
+    """
+    trailing = (cfg or {}).get("trailing") or {}
+    ticker = (sym or "").split("@")[0].upper()
+    for key, value in trailing.items():
+        if str(key).startswith("_") or not isinstance(value, dict):
+            continue
+        if ticker == str(key).upper():
+            return True
+    return False
+
+
+def manage_futures(c: FinamClient) -> set[str]:
+    """Фьючерсы: SL/TP в пунктах, безубыток и сдвиг TP по правилу владельца.
+
+    - SL = вход ∓ N пунктов, TP = вход ± 1.5N;
+    - прибыль достигла N пунктов: SL = вход (безубыток), TP = вход ± 2N
+      (сдвиг на половину переноса стопа — 0.5N).
+    """
+    cfg = load_config()
+    touched: set[str] = set()
+    orders_map = _sl_orders_by_symbol(c.active_orders())
+    for p in c.positions() or []:
+        qty = int(num(p.get("quantity")) or 0)
+        if not qty:
+            continue
+        sym = norm_symbol(p.get("symbol") or "")
+        points = _futures_points(cfg, sym)
+        if not points or _trailed_by_script(cfg, sym):
+            continue
+        short = qty < 0
+        volume = abs(qty)
+        want = _protect_side(short)
+        entry = num(p.get("average_price")) or 0.0
+        last = _fresh_last(c, sym, num(p.get("current_price")))
+        if not entry or not last:
+            continue
+        profit = (entry - last) if short else (last - entry)
+        be = profit >= points * FUTURES_BE_R - 1e-9
+        sl_target, tp_target = futures_rules.levels(entry, points, short, breakeven=be)
+        tick = _tick_size(c, sym)
+        sl_target = futures_rules.align(sl_target, tick)
+        tp_target = futures_rules.align(tp_target, tick)
+        orders = [o for o in orders_map.get(sym, []) if _order_side(o) == want]
+        covered_sl = sum(o["qty"] for o in orders if o["sl"] > 0)
+        covered_tp = sum(o["tp_qty"] for o in orders if o["tp"] > 0)
+        cur_sl = (min((o["sl"] for o in orders if o["sl"] > 0), default=0.0) if short
+                  else max((o["sl"] for o in orders if o["sl"] > 0), default=0.0))
+        cur_tp = (min((o["tp"] for o in orders if o["tp"] > 0), default=0.0) if short
+                  else max((o["tp"] for o in orders if o["tp"] > 0), default=0.0))
+        sl_ok = covered_sl == volume and abs(cur_sl - sl_target) <= tick / 2 + 1e-9
+        tp_ok = covered_tp == volume and abs(cur_tp - tp_target) <= tick / 2 + 1e-9
+        if sl_ok and tp_ok:
+            continue
+        old = [o for o in orders if (o["sl"] > 0 or o["tp"] > 0) and o.get("order_id")]
+        for o in old:
+            c.cancel_order(o["order_id"])
+        comment = (f"фьючерс: прибыль {profit:.0f} пп ≥ {points:g} — SL в безубыток, TP 2R"
+                   if be else f"фьючерс: SL {points:g} пп, TP 1.5R")
+        if _place_protection(c, sym, volume, last, sl_target, tp_target, comment, side=want):
+            touched.add(sym)
+        else:
+            for o in old:
+                try:
+                    c.place_sltp(sym, _order_side(o), o["qty"],
+                                 sl_price=o["sl"] or None, tp_price=o["tp"] or None,
+                                 sl_limit_price=(_sl_limit_price(c, sym, o["sl"], _order_side(o))
+                                                 if o["sl"] else None),
+                                 comment="фьючерс (restore)")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc}")
+    return touched
+
+
 def _limit_far_enough(order: dict, side: str) -> bool:
     """Лимит стопа достаточно далеко от уровня, чтобы сработать при гэпе."""
     level = order.get("sl") or order.get("tp") or 0.0
@@ -262,7 +351,7 @@ def _limit_far_enough(order: dict, side: str) -> bool:
     return dist >= SL_LIMIT_SLIPPAGE_FRAC * 0.9
 
 
-def rearm_limit_stops(c: FinamClient) -> set[str]:
+def rearm_limit_stops(c: FinamClient, skip: set[str] | None = None) -> set[str]:
     """Переставляет уже стоящие SLTP, у которых нет лимитной цены.
 
     Стоп без limit_price при срабатывании уходит рыночной заявкой; по части
@@ -271,6 +360,8 @@ def rearm_limit_stops(c: FinamClient) -> set[str]:
     способ исполнения.
     """
     touched: set[str] = set()
+    skip = skip or set()
+    cfg = load_config()
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -279,6 +370,8 @@ def rearm_limit_stops(c: FinamClient) -> set[str]:
         short = qty < 0
         volume = abs(qty)
         sym = norm_symbol(p.get("symbol") or "")
+        if sym in skip or _futures_points(cfg, sym):
+            continue
         want = _protect_side(short)
         orders = [o for o in sl_map.get(sym, []) if _order_side(o) == want]
         if not orders or all(_limit_far_enough(o, want) for o in orders):
@@ -320,6 +413,7 @@ def trail_longs(c: FinamClient, skip: set[str] | None = None) -> set[str]:
     """
     touched: set[str] = set()
     skip = skip or set()
+    cfg = load_config()
     for p in c.positions() or []:
         qty = num(p.get("quantity"))
         if not qty:
@@ -327,7 +421,7 @@ def trail_longs(c: FinamClient, skip: set[str] | None = None) -> set[str]:
         short = qty < 0
         volume = abs(int(qty))
         sym = norm_symbol(p.get("symbol") or "")
-        if sym in skip:
+        if sym in skip or _futures_points(cfg, sym):
             continue
         entry = num(p.get("average_price"))
         last = _fresh_last(c, sym, num(p.get("current_price")))
@@ -408,6 +502,7 @@ def place_stops_for_unprotected(c: FinamClient, skip: set[str] | None = None) ->
     """
     touched: set[str] = set()
     skip = skip or set()
+    cfg = load_config()
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -416,7 +511,7 @@ def place_stops_for_unprotected(c: FinamClient, skip: set[str] | None = None) ->
         short = qty < 0
         volume = abs(qty)
         sym = norm_symbol(p.get("symbol") or "")
-        if sym in skip:
+        if sym in skip or _futures_points(cfg, sym):
             continue
         want = _protect_side(short)
         orders = list(sl_map.get(sym, []))
@@ -468,6 +563,7 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
     `skip` — символы, которые уже обработаны в этом прогоне.
     """
     skip = skip or set()
+    cfg = load_config()
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -476,7 +572,7 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
         short = qty < 0
         volume = abs(qty)
         sym = norm_symbol(p.get("symbol") or "")
-        if sym in skip:
+        if sym in skip or _futures_points(cfg, sym):
             continue
         entry = num(p.get("average_price")) or 0.0
         last = _fresh_last(c, sym, num(p.get("current_price")))
@@ -524,7 +620,8 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
 
 def main() -> None:
     c = FinamClient()
-    skip = rearm_limit_stops(c)
+    skip = manage_futures(c)
+    skip |= rearm_limit_stops(c, skip)
     skip |= trail_longs(c, skip)
     skip |= place_stops_for_unprotected(c, skip)
     place_take_profits(c, skip)

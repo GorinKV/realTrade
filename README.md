@@ -180,6 +180,37 @@ python trailing.py BRZ6 --qty 1 --trail 0.3 --min-move 0.1 --interval 15
 - прибыль > 3% — агрессивный режим: стоп = `last × (1 − aggressive_trail_frac)`;
 - вниз стоп не двигается; при отказе API стоп восстанавливается.
 
+### Стоп-заявки: лимитная цена при срабатывании
+
+SLTP без `limit_price` при срабатывании отправляет **рыночную** заявку, а по
+части бумаг брокер её запрещает (`[161] Market orders are not permitted` —
+BAZA, CNRU). Поэтому `control_positions.py` всегда передаёт `limit_price`:
+
+- 5% за уровнем стопа (SELL ниже стопа, BUY выше), выровнено по шагу бумаги
+  (`min_step × 10^-decimals`: BAZA 0,02; CNRU 0,2; AFLT/BR 0,01);
+- сработавший стоп исполняется как лимит — по рынку, но не хуже лимита;
+- действующие SLTP без лимита переставляются (`rearm_limit_stops`), уровни
+  SL/TP при этом сохраняются;
+- анти-дребезг: стоп переставляется только при улучшении ≥ 0,15%
+  (`TRAIL_MIN_IMPROVE_FRAC`), а символ, обработанный в проходе, пропускается
+  дальше — иначе API с задержкой отдаёт только что поставленную заявку и
+  контролёр ставит дубль (два стопа на один объём = шорт после срабатывания).
+
+### Фьючерсы: стоп в пунктах, TP = 1.5 × SL (`futures_rules.py`)
+
+Правило владельца от 11.12.2026 — стопы по фьючерсам считаются в пунктах цены
+контракта, а не в процентах и не по ATR (`trade_config.json` → `futures_stops`:
+Si — 400 пп, BR — 30 пп):
+
+- SL = вход ∓ N пунктов, TP = вход ± 1.5N;
+- прибыль достигла N пунктов — **стоп в безубыток**, а TP сдвигается на
+  половину переноса стопа: 1.5R → 2R (на 0.5N дальше);
+- применяется и при входе (`autotrade.protection_levels`), и при ведении
+  позиции (`control_positions.manage_futures`);
+- фьючерсы, которые ведёт `trailing.py` (`trade_config.trailing`: NGZ6, BRZ6),
+  `control_positions` не трогает — иначе два менеджера спорят за одну позицию;
+- в нагрузку на депозит фьючерсы не входят: считается только ГО.
+
 ## Лимиты (trade_config.json)
 
 - торговое окно: **07:15–18:40** МСК (с утренней сессии MOEX) + вечерняя
@@ -210,6 +241,9 @@ python trailing.py BRZ6 --qty 1 --trail 0.3 --min-move 0.1 --interval 15
 - `POST /orders` LIMIT → `ORDER_STATUS_NEW` → `DELETE` → `ORDER_STATUS_CANCELED`;
 - `POST /sltp-orders` → `ORDER_STATUS_WATCHING` → `DELETE` → `ORDER_STATUS_DISABLED`;
 - `GET /instruments/{symbol}/quotes/latest|orderbook|trades/latest`, `bars` (TIME_FRAME_D);
-- `GET /accounts/{id}` — equity, кэш, позиции; `GET /accounts/{id}/orders` — история.
+- `GET /accounts/{id}` — equity, кэш, позиции; `GET /accounts/{id}/orders` — история;
+- `GET /accounts/{id}/trades?interval.start_time=…&interval.end_time=…` — сделки
+  с ценой исполнения (без интервала — `400 Interval 'endTime' is required`);
+  `/accounts/{id}/transactions` отдаёт пустой список, `/operations` — 404.
 
 GitHub: [GorinKV/realTrade](https://github.com/GorinKV/realTrade)

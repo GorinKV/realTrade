@@ -196,3 +196,38 @@ def test_check_rule_respects_enabled_flag():
     state = check_rule(FakeClient(trades=0), cfg, NOW)
     assert state["allowed"] is False
     assert "выключена" in state["reason"]
+
+
+class _AssetClient:
+    """Клиент-заглушка: только шаг цены фьючерса."""
+
+    def asset(self, symbol):
+        return {"min_step": "1", "decimals": 0}  # Si: шаг 1 пункт
+
+
+def test_protection_levels_futures_use_points_not_atr():
+    """Si: SL 400 пп, TP 1.5 × 400 = 600 пп; план по ATR игнорируется."""
+    plan = {"stop": 80000.0, "target": 86000.0}
+    sl, tp, new_plan, extra = autotrade.protection_levels(
+        _AssetClient(), "SiZ6@RTSX", 82539.0, plan, {"futures_stops": {"SIZ6": 400}},
+    )
+    assert (sl, tp) == (82139.0, 83139.0)
+    assert new_plan["stop"] == 82139.0 and new_plan["target"] == 83139.0
+    assert extra["futures_stop_points"] == 400
+
+
+def test_protection_levels_futures_without_rule_places_nothing():
+    sl, tp, _, extra = autotrade.protection_levels(
+        _AssetClient(), "NGZ6@RTSX", 4.0, {"stop": 3.9, "target": 4.2},
+        {"futures_stops": {"SIZ6": 400}},
+    )
+    assert sl is None and tp is None
+    assert "нет правила стопов" in extra["sltp"]["error"]
+
+
+def test_protection_levels_stock_keeps_plan():
+    plan = {"stop": 95.0, "target": 110.0}
+    sl, tp, new_plan, extra = autotrade.protection_levels(
+        _AssetClient(), "SBER@MISX", 100.0, plan, {},
+    )
+    assert (sl, tp) == (95.0, 110.0) and new_plan is plan and extra == {}

@@ -63,6 +63,7 @@ class FakeClient:
 def _atr(monkeypatch):
     """ATR 4% для тестового тикера: цель TP = вход + 2.5 ATR = +10%."""
     monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {"T": 4.0})
+    monkeypatch.setattr(control_positions, "load_config", lambda: {})
     control_positions._TICK_CACHE.clear()
 
 
@@ -404,6 +405,84 @@ def test_rearm_skips_stop_with_limit_price():
     client = FakeClient(
         positions=[_pos("BAZA@MISX", 90, 143.41, 151.6, 737.4)],
         orders=[_sl_order("BAZA@MISX", 90, 151.26, tp=160.03, limit=143.0)],
+    )
+    assert control_positions.rearm_limit_stops(client) == set()
+    assert client.placed == [] and client.canceled == []
+
+
+# -- фьючерсы: SL/TP в пунктах, безубыток и сдвиг TP на 0.5R ----------------
+
+def _fut_cfg(points=400):
+    return {"futures_stops": {"SIZ6": points}}
+
+
+def test_futures_long_initial_sl_and_tp(monkeypatch):
+    """Лонг Si: SL = вход − 400 пп, TP = вход + 1.5×400 = +600 пп."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82539.0, 0.0)])
+    assert control_positions.manage_futures(client) == {"SIZ6@RTSX"}
+    p = client.placed[0]
+    assert p["side"] == "SIDE_SELL"
+    assert p["sl"] == 82139.0
+    assert p["tp"] == 83139.0
+
+
+def test_futures_long_breakeven_and_tp_extension(monkeypatch):
+    """Прибыль 400 пп: SL в безубыток, TP сдвигается на 0.5R — с 1.5R до 2R."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82939.0, 400.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["sl"] == 82539.0
+    assert p["tp"] == 83339.0
+
+
+def test_futures_short_initial_sl_and_tp(monkeypatch):
+    """Шорт Si: SL = вход + 400 пп (BUY), TP = вход − 600 пп."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82539.0, 0.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["side"] == "SIDE_BUY"
+    assert p["sl"] == 82939.0
+    assert p["tp"] == 81939.0
+
+
+def test_futures_short_breakeven_and_tp_extension(monkeypatch):
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82139.0, 400.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["sl"] == 82539.0
+    assert p["tp"] == 81739.0
+
+
+def test_futures_no_churn_when_levels_match(monkeypatch):
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(
+        positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82539.0, 0.0)],
+        orders=[_sl_order("SIZ6@RTSX", 1, 82139.0, tp=83139.0)],
+    )
+    assert control_positions.manage_futures(client) == set()
+    assert client.placed == [] and client.canceled == []
+
+
+def test_futures_managed_by_trailing_script_are_skipped(monkeypatch):
+    """BRZ6 ведёт trailing.py — control_positions не ставит ему SL/TP от входа."""
+    cfg = {"futures_stops": {"BR": 30}, "trailing": {"BRZ6": {"trail": 0.3}}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    client = FakeClient(positions=[_pos("BRZ6@RTSX", 1, 86.0, 86.1, 0.0)])
+    assert control_positions.manage_futures(client) == set()
+    assert client.placed == []
+
+
+def test_rearm_skips_futures(monkeypatch):
+    """Стоп фьючерса не переводим в лимит: им управляет свой менеджер/трейлинг."""
+    monkeypatch.setattr(control_positions, "load_config",
+                        lambda: {"futures_stops": {"SIZ6": 400}})
+    client = FakeClient(
+        positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82539.0, 0.0)],
+        orders=[_sl_order("SIZ6@RTSX", 1, 82139.0, tp=83139.0)],
     )
     assert control_positions.rearm_limit_stops(client) == set()
     assert client.placed == [] and client.canceled == []
