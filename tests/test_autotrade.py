@@ -55,6 +55,25 @@ def test_deposit_load_uses_positions_and_margin():
     assert detail["invested"] == 100000
 
 
+def test_deposit_load_ignores_futures():
+    # Фьючерсы не входят в нагрузку: номинал исключён, ГО вычтено из маржи.
+    account = {
+        "equity": {"value": "100000"},
+        "positions": [
+            {"symbol": "BAZA@MISX", "quantity": {"value": "100"},
+             "current_price": {"value": "100"}},
+            {"symbol": "SiZ6@RTSX", "quantity": {"value": "1"},
+             "current_price": {"value": "82539"}},
+        ],
+        "portfolio_mc": {"initial_margin": {"value": "20000"}},
+    }
+    pct, detail = deposit_load_pct(account, futures_margin=9900)
+    assert pct == 10.1
+    assert detail["invested"] == 10000
+    assert detail["futures_notional"] == 82539
+    assert detail["margin_net"] == 10100
+
+
 def test_size_lots_ten_percent_of_equity():
     # 10% от 35 329 = 3 532.9; лот 10 шт по 80.9 = 809 -> 4 лота
     assert size_lots(35_329, 80.9, 10, 10.0, 32_000) == 4

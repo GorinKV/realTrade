@@ -30,6 +30,11 @@
     "gas_trading": "allowed",
     "shorts_allowed": true
   },
+  "futures_stops": {
+    "_note": "Правило владельца 11.12.2026: стопы по фьючерсам задаются в пунктах цены контракта, а не в % и не по ATR. Si — 400 пп, BR — 30 пп.",
+    "SIZ6": 400,
+    "BR": 30
+  },
   "notifications": {
     "_note": "Все посты/своды агента дублируются в Telegram (sendMessage через telegram.local.json).",
     "mirror_posts_to_telegram": true

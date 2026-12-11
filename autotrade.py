@@ -91,19 +91,68 @@ def today_traded_symbols(orders: list[dict], now: datetime | None = None) -> set
     return out
 
 
-def deposit_load_pct(account: dict) -> tuple[float, dict]:
-    """Нагрузка на депозит: max(позиции/equity, маржа/equity), %."""
+FUTURES_SUFFIX = "@RTSX"
+
+
+def is_futures(symbol: str | None) -> bool:
+    """Фьючерс Finam торгуется на RTSX: SiZ6@RTSX, BRF7@RTSX."""
+    return str(symbol or "").upper().endswith(FUTURES_SUFFIX)
+
+
+def _units_rub(obj) -> float:
+    """Сумма из {"units": "9912", "nanos": 240000000}."""
+    if isinstance(obj, dict) and ("units" in obj or "nanos" in obj):
+        return float(obj.get("units") or 0) + float(obj.get("nanos") or 0) / 1e9
+    return num(obj, 0.0) or 0.0
+
+
+def futures_initial_margin(client: FinamClient, account: dict) -> float:
+    """ГО открытых фьючерсов, ₽. При ошибке данных — 0 (маржа считается целиком)."""
+    total = 0.0
+    for p in account.get("positions") or []:
+        sym = p.get("symbol")
+        if not is_futures(sym):
+            continue
+        qty = abs(num(p.get("quantity"), 0.0) or 0.0)
+        if not qty:
+            continue
+        try:
+            params = client.asset_params(sym)
+        except Exception:  # noqa: BLE001
+            return 0.0
+        total += qty * _units_rub(params.get("long_initial_margin"))
+    return total
+
+
+def deposit_load_pct(account: dict, futures_margin: float = 0.0) -> tuple[float, dict]:
+    """Нагрузка на депозит: max(акции/equity, (маржа − ГО фьючерсов)/equity), %.
+
+    Фьючерсы в нагрузку не считаются (правило владельца 11.12.2026):
+    их номинал не входит в позиции, а ГО вычитается из маржи брокера.
+    """
     equity = num(account.get("equity"), 0.0) or 0.0
     invested = 0.0
+    futures_notional = 0.0
     for p in account.get("positions") or []:
         qty = num(p.get("quantity"), 0.0) or 0.0
         price = num(p.get("current_price")) or num(p.get("average_price")) or 0.0
+        if is_futures(p.get("symbol")):
+            futures_notional += qty * price
+            continue
         invested += qty * price
     margin = num((account.get("portfolio_mc") or {}).get("initial_margin"), 0.0) or 0.0
+    margin_net = max(margin - max(float(futures_margin or 0.0), 0.0), 0.0)
+    detail = {
+        "invested": round(invested, 2),
+        "margin": round(margin, 2),
+        "margin_net": round(margin_net, 2),
+        "futures_notional": round(futures_notional, 2),
+        "equity": equity,
+    }
     if equity <= 0:
-        return 0.0, {"invested": invested, "margin": margin, "equity": equity}
-    pct = max(invested / equity * 100, margin / equity * 100)
-    return round(pct, 2), {"invested": round(invested, 2), "margin": round(margin, 2), "equity": equity}
+        return 0.0, detail
+    pct = max(invested / equity * 100, margin_net / equity * 100)
+    return round(pct, 2), detail
 
 
 def size_lots(
@@ -165,7 +214,7 @@ def pick_best(candidates: list[dict], cfg: dict) -> dict | None:
 def check_rule(client: FinamClient, cfg: dict, now: datetime | None = None) -> dict:
     account = client.account()
     trades = count_today_trades(client.orders(), now)
-    load, detail = deposit_load_pct(account)
+    load, detail = deposit_load_pct(account, futures_initial_margin(client, account))
     allowed = (
         bool(cfg["enabled"])
         and trades < int(cfg["max_trades_per_day"])
@@ -279,7 +328,7 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         return result
     quantity = lots * lotsize
     value = quantity * price
-    load_after, _ = deposit_load_pct(account)
+    load_after, _ = deposit_load_pct(account, futures_initial_margin(client, account))
     if load_after + value / equity * 100 >= float(cfg["max_deposit_load_pct"]):
         result = {"status": "skipped", "reason": f"после сделки нагрузка превысит {cfg['max_deposit_load_pct']}%"}
         _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_skipped", **result})
