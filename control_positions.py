@@ -16,6 +16,8 @@
   - при прибыли > aggressive_from (3%) стоп ставится на aggressive_trail_frac (0.5%)
     от текущей цены — агрессивный трейлинг.
 """
+import math
+
 import screener
 from finam_client import FinamClient, norm_symbol, num
 from pretrade import load_config
@@ -25,6 +27,13 @@ AGGRESSIVE_TRAIL_FRAC = 0.005
 STOP_LOSS_FRAC = 0.005  # дистанция стоп-лосса от цены для unprotected лонгов
 TAKE_PROFIT_ATR = 2.5  # тейк-профит: вход + 2.5 дневных ATR
 TP_REPLACE_TOLERANCE = 0.02  # TP переставляем, если уровень отличается больше чем на 2%
+# Стоп-заявка при срабатывании превращается в лимитную по этой цене (SELL ниже
+# стопа, BUY выше). Без лимита брокер шлёт рыночную заявку, а по части бумаг
+# (BAZA: «Market orders are not permitted») она отклоняется — стоп не работает.
+SL_LIMIT_SLIPPAGE_FRAC = 0.05
+# Не переставляем стоп ради улучшения меньше 0.15%: иначе каждые 10 минут
+# отмена+новая заявка, разрывы в защите и десятки отклонённых заявок.
+TRAIL_MIN_IMPROVE_FRAC = 0.0015
 _ATR_CACHE: dict[str, float] | None = None
 MOEX_INDEX = "RTSI@MISX"
 MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
@@ -72,6 +81,7 @@ def _sl_orders_by_symbol(orders) -> dict[str, list[dict]]:
             "sl": num(s.get("sl_price")) or 0.0,
             "tp_qty": int(num(s.get("quantity_tp"), 0) or 0),
             "tp": num(s.get("tp_price")) or 0.0,
+            "limit": num(s.get("limit_price")) or 0.0,
         })
     return out
 
@@ -89,6 +99,61 @@ def _protect_side(short: bool) -> str:
 def _order_side(order: dict) -> str:
     """Сторона защитной заявки; у старых записей поля нет — считаем лонгом."""
     return order.get("side") or "SIDE_SELL"
+
+
+def _fresh_last(c: FinamClient, sym: str, fallback: float | None = None) -> float | None:
+    """Последняя цена из свежей котировки, иначе из позиции.
+
+    Позиция отдаёт цену с задержкой: по ней стоп иногда считался выше рынка,
+    и брокер отклонял его как мгновенно сработавший маркет.
+    """
+    try:
+        last = num((c.quote(sym) or {}).get("last"))
+        if last:
+            return last
+    except Exception:  # noqa: BLE001 - котировка не должна ломать контроль
+        pass
+    return fallback
+
+
+_TICK_CACHE: dict[str, float] = {}
+
+
+def _tick_size(c: FinamClient, sym: str) -> float:
+    """Шаг цены бумаги: min_step * 10^-decimals (CNRU: 2, 1 -> 0.2)."""
+    if sym not in _TICK_CACHE:
+        tick = 0.01
+        try:
+            a = c.asset(sym) or {}
+            step = num(a.get("min_step"))
+            decimals = int(num(a.get("decimals")) or 2)
+            if step and step > 0:
+                tick = step / (10 ** decimals)
+        except Exception:  # noqa: BLE001 - без шага считаем 0.01
+            pass
+        _TICK_CACHE[sym] = tick
+    return _TICK_CACHE[sym]
+
+
+def _sl_limit_price(c: FinamClient, sym: str, sl_price: float, side: str) -> float:
+    """Лимитная цена заявки, которая уйдёт при срабатывании стопа.
+
+    Лонг (SELL): ниже стопа, шорт (BUY): выше — чтобы заявка точно исполнилась.
+    Цена выравнивается по шагу бумаги: иначе брокер отвечает
+    «{37} Invalid value for field: SLPrice».
+    """
+    tick = _tick_size(c, sym)
+    if side == "SIDE_BUY":
+        cand = max(sl_price * (1.0 + SL_LIMIT_SLIPPAGE_FRAC), sl_price + tick)
+        cand = math.ceil(cand / tick - 1e-9) * tick
+        if cand <= sl_price:
+            cand += tick
+    else:
+        cand = min(sl_price * (1.0 - SL_LIMIT_SLIPPAGE_FRAC), sl_price - tick)
+        cand = math.floor(cand / tick + 1e-9) * tick
+        if cand >= sl_price:
+            cand -= tick
+    return round(cand, 6)
 
 
 def _atr_pct_map() -> dict[str, float]:
@@ -143,11 +208,20 @@ def _place_protection(c: FinamClient, sym: str, qty: int, last: float,
     for cand_tp in tp_cands:
         for cand_sl in sl_cands:
             try:
+                if cand_sl:
+                    limit = _sl_limit_price(c, sym, cand_sl, side)
+                elif cand_tp:
+                    # TP-заявка тоже должна уходить лимитом: маркет по BAZA/CNRU запрещён
+                    limit = _sl_limit_price(c, sym, cand_tp, side)
+                else:
+                    limit = None
                 c.place_sltp(sym, side, qty, sl_price=cand_sl,
-                             tp_price=cand_tp, comment=comment)
+                             tp_price=cand_tp, sl_limit_price=limit,
+                             comment=comment)
                 sl_note = f"SL {cand_sl:.4f}" if cand_sl else "SL —"
                 tp_note = f"TP {cand_tp:.4f}" if cand_tp else "TP —"
-                print(f"{sym}: {sl_note} / {tp_note} на {qty} шт ({comment})")
+                lim_note = f" (лимит {limit})" if limit else ""
+                print(f"{sym}: {sl_note} / {tp_note}{lim_note} на {qty} шт ({comment})")
                 return True
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -178,8 +252,74 @@ def _tp_ladder(price: float, last: float, side: str = "SIDE_SELL") -> list[float
     return out
 
 
-def trail_longs(c: FinamClient) -> None:
-    """Трейлинг лонгов и шортов: стоп только ужесточается, никогда не ослабляется."""
+def _limit_far_enough(order: dict, side: str) -> bool:
+    """Лимит стопа достаточно далеко от уровня, чтобы сработать при гэпе."""
+    level = order.get("sl") or order.get("tp") or 0.0
+    if order.get("limit", 0.0) <= 0 or level <= 0:
+        return False
+    dist = ((level - order["limit"]) if side == "SIDE_SELL"
+            else (order["limit"] - level)) / level
+    return dist >= SL_LIMIT_SLIPPAGE_FRAC * 0.9
+
+
+def rearm_limit_stops(c: FinamClient) -> set[str]:
+    """Переставляет уже стоящие SLTP, у которых нет лимитной цены.
+
+    Стоп без limit_price при срабатывании уходит рыночной заявкой; по части
+    бумаг (BAZA: «Market orders are not permitted») брокер её отклоняет, и
+    позиция остаётся без защиты. Уровни SL/TP сохраняются — меняется только
+    способ исполнения.
+    """
+    touched: set[str] = set()
+    sl_map = _sl_orders_by_symbol(c.active_orders())
+    for p in c.positions() or []:
+        qty = int(num(p.get("quantity")) or 0)
+        if not qty:
+            continue
+        short = qty < 0
+        volume = abs(qty)
+        sym = norm_symbol(p.get("symbol") or "")
+        want = _protect_side(short)
+        orders = [o for o in sl_map.get(sym, []) if _order_side(o) == want]
+        if not orders or all(_limit_far_enough(o, want) for o in orders):
+            continue
+        covered = sum(o["qty"] for o in orders if o["sl"] > 0)
+        tps = [o["tp"] for o in orders if o["tp"] > 0]
+        if covered not in (0, volume) or (covered == 0 and not tps):
+            continue  # неполное покрытие долечит place_stops_for_unprotected
+        sl_cur = (min((o["sl"] for o in orders if o["sl"] > 0), default=0.0) if short
+                  else max((o["sl"] for o in orders if o["sl"] > 0), default=0.0))
+        tp_cur = (min(tps) if short else max(tps)) if tps else 0.0
+        last = _fresh_last(c, sym, num(p.get("current_price")))
+        if not last:
+            continue
+        old = [o for o in orders if o.get("order_id")]
+        for o in old:
+            c.cancel_order(o["order_id"])
+        if _place_protection(c, sym, volume, last, sl_cur or None, tp_cur or None,
+                             "re-arm: лимитная цена стопа", side=want):
+            touched.add(sym)
+        else:
+            for o in old:
+                try:
+                    c.place_sltp(sym, _order_side(o), o["qty"],
+                                 sl_price=o["sl"] or None, tp_price=o["tp"] or None,
+                                 comment="re-arm (restore)")
+                    print(f"{sym}: старая защита восстановлена (SL {o['sl']} / TP {o['tp']})")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc}")
+    return touched
+
+
+def trail_longs(c: FinamClient, skip: set[str] | None = None) -> set[str]:
+    """Трейлинг лонгов и шортов: стоп только ужесточается, никогда не ослабляется.
+
+    Возвращает символы, по которым защита уже переставлена в этом прогоне:
+    следующие проходы их пропускают, иначе из-за задержки выдачи заявок
+    ставился дубль на весь объём.
+    """
+    touched: set[str] = set()
+    skip = skip or set()
     for p in c.positions() or []:
         qty = num(p.get("quantity"))
         if not qty:
@@ -187,8 +327,10 @@ def trail_longs(c: FinamClient) -> None:
         short = qty < 0
         volume = abs(int(qty))
         sym = norm_symbol(p.get("symbol") or "")
+        if sym in skip:
+            continue
         entry = num(p.get("average_price"))
-        last = num(p.get("current_price"))
+        last = _fresh_last(c, sym, num(p.get("current_price")))
         if not entry or not last:
             continue
         profit_pct = ((entry / last) - 1.0) * 100 if short else (last / entry - 1.0) * 100
@@ -226,7 +368,9 @@ def trail_longs(c: FinamClient) -> None:
         cur_sl = (min((o["sl"] for o in active_sl), default=0.0) if short
                   else max((o["sl"] for o in active_sl), default=0.0))
         tight_enough = (cur_sl <= target_sl + 0.001) if short else (cur_sl >= target_sl - 0.001)
-        if covered == volume and tight_enough:
+        improve = (cur_sl - target_sl) if short else (target_sl - cur_sl)
+        # Переставляем только если защита неполная или улучшение заметное.
+        if covered == volume and (tight_enough or improve < cur_sl * TRAIL_MIN_IMPROVE_FRAC):
             continue
         tp_target = _tp_target(entry, last, sym, short)
         # Если объём защиты не совпадает с позицией (несколько SL или частичный
@@ -243,19 +387,27 @@ def trail_longs(c: FinamClient) -> None:
                 try:
                     c.place_sltp(sym, _order_side(o), o["qty"],
                                  sl_price=o["sl"] or None, tp_price=o["tp"] or None,
+                                 sl_limit_price=(_sl_limit_price(c, sym, o["sl"], _order_side(o))
+                                                 if o["sl"] else None),
                                  comment="trail (restore)")
                     print(f"{sym}: старая защита восстановлена (SL {o['sl']} / TP {o['tp']})")
                 except Exception as exc2:  # noqa: BLE001
                     print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc2}")
+        else:
+            touched.add(sym)
+    return touched
 
 
-def place_stops_for_unprotected(c: FinamClient) -> None:
+def place_stops_for_unprotected(c: FinamClient, skip: set[str] | None = None) -> set[str]:
     """Доливает SL, если позиция не защищена или защищена частично.
 
     Работает симметрично для лонгов и шортов: лонг закрывается SELL-стопом
     ниже входа, шорт — BUY-стопом выше входа. Заявки не той стороны (например,
     SELL-стоп на шорте, который увеличил бы позицию) снимаются.
+    `skip` — символы, защиту которых уже переставил трейлинг в этом прогоне.
     """
+    touched: set[str] = set()
+    skip = skip or set()
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -264,6 +416,8 @@ def place_stops_for_unprotected(c: FinamClient) -> None:
         short = qty < 0
         volume = abs(qty)
         sym = norm_symbol(p.get("symbol") or "")
+        if sym in skip:
+            continue
         want = _protect_side(short)
         orders = list(sl_map.get(sym, []))
         wrong = [o for o in orders if (o["sl"] > 0 or o["tp"] > 0) and _order_side(o) != want]
@@ -284,7 +438,7 @@ def place_stops_for_unprotected(c: FinamClient) -> None:
         if missing <= 0:
             continue  # защита полная — не трогаем
         entry = num(p.get("average_price")) or 0.0
-        last = num(p.get("current_price"))
+        last = _fresh_last(c, sym, num(p.get("current_price")))
         if not last:
             continue
         if short:
@@ -299,17 +453,21 @@ def place_stops_for_unprotected(c: FinamClient) -> None:
         covered_tp = sum(o["tp_qty"] for o in orders if o["tp"] > 0 and _order_side(o) == want)
         if tp_target and covered_tp + missing > volume:
             tp_target = None  # тейк уже покрыт отдельной заявкой — не дублируем
-        _place_protection(c, sym, missing, last, target_sl, tp_target,
-                          f"stop loss (top-up {missing}/{volume} шт, "
-                          f"было защищено {covered}/{volume})", side=want)
+        if _place_protection(c, sym, missing, last, target_sl, tp_target,
+                             f"stop loss (top-up {missing}/{volume} шт, "
+                             f"было защищено {covered}/{volume})", side=want):
+            touched.add(sym)
+    return touched
 
 
-def place_take_profits(c: FinamClient) -> None:
+def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
     """Доливает TP = вход ± 2.5 ATR и переставляет устаревший уровень.
 
     Для шорта цель ниже входа. Уровень считается устаревшим, если отличается
     от цели больше чем на TP_REPLACE_TOLERANCE. При перестановке SL сохраняется.
+    `skip` — символы, которые уже обработаны в этом прогоне.
     """
+    skip = skip or set()
     sl_map = _sl_orders_by_symbol(c.active_orders())
     for p in c.positions() or []:
         qty = int(num(p.get("quantity")) or 0)
@@ -318,8 +476,10 @@ def place_take_profits(c: FinamClient) -> None:
         short = qty < 0
         volume = abs(qty)
         sym = norm_symbol(p.get("symbol") or "")
+        if sym in skip:
+            continue
         entry = num(p.get("average_price")) or 0.0
-        last = num(p.get("current_price"))
+        last = _fresh_last(c, sym, num(p.get("current_price")))
         if not entry or not last:
             continue
         want = _protect_side(short)
@@ -355,6 +515,8 @@ def place_take_profits(c: FinamClient) -> None:
                 try:
                     c.place_sltp(sym, _order_side(o), o["qty"],
                                  sl_price=o["sl"] or None, tp_price=o["tp"] or None,
+                                 sl_limit_price=(_sl_limit_price(c, sym, o["sl"], _order_side(o))
+                                                 if o["sl"] else None),
                                  comment="take profit (restore)")
                 except Exception as exc2:  # noqa: BLE001
                     print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc2}")
@@ -362,11 +524,25 @@ def place_take_profits(c: FinamClient) -> None:
 
 def main() -> None:
     c = FinamClient()
-    trail_longs(c)
-    place_stops_for_unprotected(c)
-    place_take_profits(c)
-    sl_map = _sl_orders_by_symbol(c.active_orders())
-    positions = c.positions()
+    skip = rearm_limit_stops(c)
+    skip |= trail_longs(c, skip)
+    skip |= place_stops_for_unprotected(c, skip)
+    place_take_profits(c, skip)
+    # API отдаёт SLTP с небольшой задержкой: даём заявкам появиться, чтобы
+    # итоговая карточка не показала ложное «без стопа».
+    import time
+    for attempt in range(4):
+        sl_map = _sl_orders_by_symbol(c.active_orders())
+        positions = c.positions()
+        uncovered = [
+            norm_symbol(p.get("symbol") or "")
+            for p in positions or []
+            if abs(int(num(p.get("quantity")) or 0)) > 0
+            and not any(o["sl"] > 0 for o in sl_map.get(norm_symbol(p.get("symbol") or ""), []))
+        ]
+        if not uncovered or attempt == 3:
+            break
+        time.sleep(0.5)
     print(f"## Контроль позиций {c.account_id}")
     for p in positions or []:
         sym = norm_symbol(p.get("symbol") or "")

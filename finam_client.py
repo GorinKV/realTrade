@@ -253,6 +253,7 @@ class FinamClient:
         *,
         sl_price: float | None = None,
         tp_price: float | None = None,
+        sl_limit_price: float | None = None,
         valid_before: str = "VALID_BEFORE_GOOD_TILL_CANCEL",
         comment: str = "",
     ) -> dict:
@@ -267,6 +268,12 @@ class FinamClient:
         if sl_price is not None:
             body["quantity_sl"] = {"value": str(quantity)}
             body["sl_price"] = {"value": f"{sl_price:.6f}"}
+            # limit_price = цена заявки, которая уйдёт при срабатывании стопа.
+            # 0/None -> рыночная заявка; для бумаг, где маркет запрещён
+            # (например BAZA: «Market orders are not permitted»), стоп
+            # без лимита брокер отклоняет и позиция остаётся без защиты.
+            if sl_limit_price is not None:
+                body["limit_price"] = {"value": f"{sl_limit_price:.6f}"}
         if tp_price is not None:
             body["quantity_tp"] = {"value": str(quantity)}
             body["tp_price"] = {"value": f"{tp_price:.6f}"}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+import math
 
 import control_positions
 
@@ -16,8 +17,16 @@ class FakeClient:
         self.index_open = index_open
 
     def quote(self, symbol):
-        assert symbol == "RTSI@MISX"
-        return {"last": {"value": str(self.index_last)}, "open": {"value": str(self.index_open)}}
+        if symbol == "RTSI@MISX":
+            return {"last": {"value": str(self.index_last)},
+                    "open": {"value": str(self.index_open)}}
+        for p in self.positions_list:
+            if p.get("symbol") == symbol:
+                return {"last": p.get("current_price") or {}}
+        return {}
+
+    def asset(self, symbol):
+        return {"min_step": "1", "decimals": 2}  # 1 * 10^-2 = шаг 0.01
 
     def positions(self):
         return self.positions_list
@@ -30,9 +39,10 @@ class FakeClient:
         self.orders = [o for o in self.orders if o.get("order_id") != order_id]
         return {"order_id": order_id, "status": "ORDER_STATUS_DISABLED"}
 
-    def place_sltp(self, symbol, side, quantity, *, sl_price=None, tp_price=None, comment="", **kw):
+    def place_sltp(self, symbol, side, quantity, *, sl_price=None, tp_price=None,
+                   sl_limit_price=None, comment="", **kw):
         self.placed.append({"symbol": symbol, "side": side, "quantity": quantity, "sl": sl_price,
-                            "tp": tp_price, "comment": comment})
+                            "tp": tp_price, "limit": sl_limit_price, "comment": comment})
         order = {
             "order_id": f"new{len(self.placed)}",
             "status": "ORDER_STATUS_WATCHING",
@@ -53,6 +63,7 @@ class FakeClient:
 def _atr(monkeypatch):
     """ATR 4% для тестового тикера: цель TP = вход + 2.5 ATR = +10%."""
     monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {"T": 4.0})
+    control_positions._TICK_CACHE.clear()
 
 
 def _pos(symbol, qty, entry, last, pnl):
@@ -65,7 +76,7 @@ def _pos(symbol, qty, entry, last, pnl):
     }
 
 
-def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None, side="SIDE_SELL"):
+def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None, side="SIDE_SELL", limit=0.0):
     return {
         "order_id": oid,
         "status": "ORDER_STATUS_WATCHING",
@@ -76,6 +87,7 @@ def _sl_order(symbol, qty, sl, oid="sl1", tp=None, tp_qty=None, side="SIDE_SELL"
             "sl_price": {"value": str(sl)},
             "quantity_tp": {"value": str(tp_qty if tp_qty is not None else (qty if tp else 0))},
             "tp_price": {"value": str(tp or 0)},
+            "limit_price": {"value": str(limit)},
         },
     }
 
@@ -327,3 +339,71 @@ def test_take_profit_short_below_entry():
     assert client.placed[0]["side"] == "SIDE_BUY"
     assert client.placed[0]["tp"] == 90.0
     assert client.placed[0]["sl"] is None
+
+
+# -- лимитная цена стопа и защита от дребезга ---------------------------------
+
+def test_stop_placed_with_limit_price_below_sl():
+    """Стоп лонга: заявка при срабатывании — лимит на 1% ниже стопа (маркет запрещён)."""
+    client = FakeClient(positions=[_pos("BAZA@MISX", 90, 143.41, 151.6, 737.4)])
+    control_positions.place_stops_for_unprotected(client)
+    assert len(client.placed) == 1
+    p = client.placed[0]
+    sl = round(143.41 * (1.0 - 0.005), 4)  # незащищённый лонг: стоп от входа
+    frac = control_positions.SL_LIMIT_SLIPPAGE_FRAC
+    raw = min(sl * (1 - frac), sl - 0.01)
+    expected = math.floor(raw / 0.01 + 1e-9) * 0.01  # шаг бумаги 0.01
+    assert p["sl"] == sl
+    assert p["limit"] == round(expected, 6)
+    assert p["limit"] < p["sl"]
+
+
+def test_short_stop_limit_above_sl():
+    """Шорт: лимит при срабатывании BUY-стопа — выше стопа."""
+    client = FakeClient(positions=[_pos("T@MISX", -40, 100.0, 105.0, -200.0)])
+    control_positions.place_stops_for_unprotected(client)
+    p = client.placed[0]
+    assert p["side"] == "SIDE_BUY"
+    assert p["limit"] > p["sl"]
+
+
+def test_trail_ignores_tiny_stop_improvement():
+    """Улучшение стопа на 0.08% (<0.15%) не стоит отмены/перестановки заявки."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 4, 100.0, 104.0, 16.0)],
+        orders=[_sl_order("T@MISX", 4, 103.4)],
+    )
+    control_positions.trail_longs(client)
+    assert client.placed == []
+    assert client.canceled == []
+
+
+def test_place_stops_skips_symbols_touched_this_run():
+    """Символ уже обработан трейлингом — второй проход не ставит дубль."""
+    client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)])
+    control_positions.place_stops_for_unprotected(client, {"T@MISX"})
+    assert client.placed == []
+
+
+def test_rearm_replaces_stop_without_limit_price():
+    """Действующий стоп без limit_price переставляется с лимитом, уровни сохраняются."""
+    client = FakeClient(
+        positions=[_pos("BAZA@MISX", 90, 143.41, 151.6, 737.4)],
+        orders=[_sl_order("BAZA@MISX", 90, 151.26, "old", tp=160.03)],
+    )
+    touched = control_positions.rearm_limit_stops(client)
+    assert touched == {"BAZA@MISX"}
+    assert client.canceled == ["old"]
+    assert len(client.placed) == 1
+    p = client.placed[0]
+    assert p["sl"] == 151.26 and p["tp"] == 160.03
+    assert p["limit"] > 0
+
+
+def test_rearm_skips_stop_with_limit_price():
+    client = FakeClient(
+        positions=[_pos("BAZA@MISX", 90, 143.41, 151.6, 737.4)],
+        orders=[_sl_order("BAZA@MISX", 90, 151.26, tp=160.03, limit=143.0)],
+    )
+    assert control_positions.rearm_limit_stops(client) == set()
+    assert client.placed == [] and client.canceled == []

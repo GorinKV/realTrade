@@ -158,3 +158,18 @@ def test_place_sltp_body(monkeypatch):
     assert body["sl_price"]["value"] == "2.090000"
     assert body["tp_price"]["value"] == "2.350000"
     assert body["valid_before"] == "VALID_BEFORE_GOOD_TILL_CANCEL"
+    assert "limit_price" not in body  # без лимита — рыночная заявка при срабатывании
+
+
+def test_place_sltp_limit_price_body(monkeypatch):
+    """limit_price передаётся: маркет по части бумаг запрещён, стоп должен быть лимитным."""
+    captured = {}
+
+    def fake_request(self, method, path, body=None, **kw):
+        captured.update({"path": path, "body": body})
+        return {"order_id": "1", "status": "ORDER_STATUS_WATCHING"}
+
+    monkeypatch.setattr(FinamClient, "request", fake_request)
+    client = FinamClient(secret="x", account_id="950034")
+    client.place_sltp("BAZA", "SELL", 90, sl_price=151.26, sl_limit_price=149.75)
+    assert captured["body"]["limit_price"]["value"] == "149.750000"
