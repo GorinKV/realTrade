@@ -33,6 +33,41 @@ MSK = ZoneInfo("Europe/Moscow")
 MAX_SPREAD_PCT = 0.4
 
 
+MIX_CONTRACTS = ("MXZ6@RTSX", "MXH7@RTSX", "MXM7@RTSX", "MXU7@RTSX", "MXZ7@RTSX")
+_MONTH_CODES = {"F": "01", "G": "02", "H": "03", "J": "04", "K": "05", "M": "06",
+                "N": "07", "Q": "08", "U": "09", "V": "10", "X": "11", "Z": "12"}
+
+
+def mix_label(symbol: str) -> str:
+    """MXZ6@RTSX -> MIX-12.26 (месячный код MOEX + последняя цифра года)."""
+    ticker = symbol.split("@")[0]
+    if len(ticker) == 4 and ticker[2] in _MONTH_CODES and ticker[3].isdigit():
+        return f"MIX-{_MONTH_CODES[ticker[2]]}.2{ticker[3]}"
+    return "MIX"
+
+
+def front_mix_contract(client: FinamClient) -> str | None:
+    """Ближайший живой контракт MIX: первый со свежей котировкой (<= 3 дней)."""
+    now = datetime.now(ZoneInfo("UTC"))
+    for sym in MIX_CONTRACTS:
+        try:
+            q = client.quote(sym) or {}
+        except Exception:  # noqa: BLE001 - без данных пробуем следующий контракт
+            continue
+        last = num(q.get("last"))
+        ts = q.get("timestamp") or ""
+        if last is None or len(ts) < 19:
+            continue
+        try:
+            quoted = datetime.fromisoformat(ts[:19] + "+00:00")
+        except ValueError:
+            continue
+        if (now - quoted).total_seconds() > 3 * 86400:
+            continue
+        return sym
+    return None
+
+
 def telegram_send(text: str) -> bool:
     try:
         conf = json.loads(TELEGRAM_CONF.read_text(encoding="utf-8"))
@@ -76,7 +111,7 @@ def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
             }
         )
 
-    covered: dict[str, float] = {}
+    covered: dict[tuple[str, str], float] = {}
     pending: list[dict] = []
     orders_error = None
     try:
@@ -92,11 +127,13 @@ def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
         sltp = order.get("sltp_order") or {}
         if sltp:
             symbol = sltp.get("symbol", "")
-            covered[symbol] = covered.get(symbol, 0.0) + (num(sltp.get("quantity_sl"), 0.0) or 0.0)
+            side = sltp.get("side") or ""
+            covered[(symbol, side)] = covered.get((symbol, side), 0.0) + (num(sltp.get("quantity_sl"), 0.0) or 0.0)
             pending.append(
                 {
                     "order_id": order.get("order_id"),
                     "symbol": symbol,
+                    "side": side,
                     "status": order.get("status"),
                     "sl": num(sltp.get("sl_price")),
                     "tp": num(sltp.get("tp_price")),
@@ -125,13 +162,15 @@ def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
     for p in positions:
         if orders_error is not None:
             break
-        if covered.get(p["symbol"], 0.0) < p["qty"]:
+        volume = abs(p["qty"])
+        want = "SIDE_BUY" if (p.get("qty") or 0) < 0 else "SIDE_SELL"
+        if covered.get((p["symbol"], want), 0.0) < volume:
             lines.append(
-                f"  ⚠️ {p['symbol']}: без стопа {p['qty'] - covered.get(p['symbol'], 0.0):.0f} шт из {p['qty']:.0f}"
+                f"  ⚠️ {p['symbol']}: без стопа {volume - covered.get((p['symbol'], want), 0.0):.0f} шт из {volume:.0f}"
             )
 
-    # Сводка защиты: безубыток (стоп ≥ входа) / защищённая прибыль (стоп ≥ +0.9%) / плюс без безубытка / минус
-    sl_by_symbol = {d["symbol"]: d["sl"] for d in pending if d.get("sl")}
+    # Сводка защиты: безубыток (стоп у входа) / защищённая прибыль (стоп лучше входа на ≥0.9%) / плюс без безубытка / минус
+    sl_by_symbol = {(d["symbol"], d["side"]): d["sl"] for d in pending if d.get("sl")}
     stats: dict[str, object] = {
         "total": len(positions),
         "breakeven": [],
@@ -145,8 +184,11 @@ def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
         if not avg:
             continue
         sym = (p["symbol"] or "").split("@")[0]
-        sl = sl_by_symbol.get(p["symbol"])
-        ratio = (sl / avg - 1.0) if sl else None
+        short = (p.get("qty") or 0) < 0
+        want = "SIDE_BUY" if short else "SIDE_SELL"
+        sl = sl_by_symbol.get((p["symbol"], want))
+        # Для шорта прибыль защищена, когда стоп ниже входа, для лонга — выше.
+        ratio = ((1.0 - sl / avg) if short else (sl / avg - 1.0)) if sl else None
         if not sl:
             stats["unprotected"].append(sym)
         if ratio is not None and ratio >= 0.009:
@@ -161,8 +203,8 @@ def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
         return f"{name}: {len(items)}" + (f" — {', '.join(items)}" if items else " — нет")
 
     lines.append(f"  Защита портфеля: позиций {stats['total']}")
-    lines.append("    " + _fmt("безубыток (стоп ≥ входа)", stats["breakeven"]))
-    lines.append("    " + _fmt("защищённая прибыль (стоп ≥ +0.9%)", stats["protected"]))
+    lines.append("    " + _fmt("безубыток (стоп у входа)", stats["breakeven"]))
+    lines.append("    " + _fmt("защищённая прибыль (стоп лучше входа на ≥0.9%)", stats["protected"]))
     lines.append("    " + _fmt("плюс без безубытка", stats["plus_plain"]))
     lines.append("    " + _fmt("в минусе", stats["minus"]))
     if stats["unprotected"]:
@@ -278,8 +320,11 @@ def main() -> int:
         ("GNZ6@RTSX", "Фьючерс: золото (GOLDM-12.26)"),
         ("SVZ6@RTSX", "Фьючерс: серебро (SI/SILV-12.26)"),
         ("SIZ6@RTSX", "Фьючерс: Si-12.26 (USD/RUB)"),
-        ("RTSI@RTSX", "Индекс РФ (RTS)"),
     )
+    mix = front_mix_contract(client)
+    if mix:
+        futures_candidates += ((mix, f"Фьючерс: индекс МосБиржи ({mix_label(mix)})"),)
+    futures_candidates += (("RTSI@RTSX", "Индекс РФ (RTS)"),)
     futures_lines = [
         "",
         "## Фьючерсы",
