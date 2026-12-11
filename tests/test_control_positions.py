@@ -413,7 +413,7 @@ def test_rearm_skips_stop_with_limit_price():
 # -- фьючерсы: SL/TP в пунктах, безубыток и сдвиг TP на 0.5R ----------------
 
 def _fut_cfg(points=400):
-    return {"futures_stops": {"SIZ6": points}}
+    return {"futures_stops": {"SI": points}}
 
 
 def test_futures_long_initial_sl_and_tp(monkeypatch):
@@ -479,7 +479,7 @@ def test_futures_managed_by_trailing_script_are_skipped(monkeypatch):
 def test_rearm_skips_futures(monkeypatch):
     """Стоп фьючерса не переводим в лимит: им управляет свой менеджер/трейлинг."""
     monkeypatch.setattr(control_positions, "load_config",
-                        lambda: {"futures_stops": {"SIZ6": 400}})
+                        lambda: {"futures_stops": {"SI": 400}})
     client = FakeClient(
         positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82539.0, 0.0)],
         orders=[_sl_order("SIZ6@RTSX", 1, 82139.0, tp=83139.0)],

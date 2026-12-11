@@ -209,7 +209,7 @@ def test_protection_levels_futures_use_points_not_atr():
     """Si: SL 400 пп, TP 1.5 × 400 = 600 пп; план по ATR игнорируется."""
     plan = {"stop": 80000.0, "target": 86000.0}
     sl, tp, new_plan, extra = autotrade.protection_levels(
-        _AssetClient(), "SiZ6@RTSX", 82539.0, plan, {"futures_stops": {"SIZ6": 400}},
+        _AssetClient(), "SiZ6@RTSX", 82539.0, plan, {"futures_stops": {"SI": 400}},
     )
     assert (sl, tp) == (82139.0, 83139.0)
     assert new_plan["stop"] == 82139.0 and new_plan["target"] == 83139.0
@@ -219,7 +219,7 @@ def test_protection_levels_futures_use_points_not_atr():
 def test_protection_levels_futures_without_rule_places_nothing():
     sl, tp, _, extra = autotrade.protection_levels(
         _AssetClient(), "NGZ6@RTSX", 4.0, {"stop": 3.9, "target": 4.2},
-        {"futures_stops": {"SIZ6": 400}},
+        {"futures_stops": {"SI": 400}},
     )
     assert sl is None and tp is None
     assert "нет правила стопов" in extra["sltp"]["error"]

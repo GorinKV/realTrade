@@ -2,7 +2,7 @@
 import futures_rules
 
 
-CFG = {"futures_stops": {"_note": "Si 400, BR 30", "SIZ6": 400, "BR": 30}}
+CFG = {"futures_stops": {"_note": "Si 400, BR 30", "SI": 400, "BR": 30}}
 
 
 def test_stop_points_by_ticker():
