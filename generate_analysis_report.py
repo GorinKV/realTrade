@@ -12,12 +12,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,8 +30,13 @@ from finam_client import FinamClient, book_summary, num  # noqa: E402
 
 OUT = Path("/opt/app/scripts/analysis")
 TELEGRAM_CONF = Path("/opt/app/telegram.local.json")
+TELEGRAM_STATE = OUT / "telegram_state.json"
 MSK = ZoneInfo("Europe/Moscow")
 MAX_SPREAD_PCT = 0.4
+# Свежесть котировок: если самый новый тик старше, считаем рынок закрытым и в Telegram не шлём.
+STALE_AFTER_SEC = 15 * 60
+# Антидубль: то же самое сообщение повторно не чаще, чем раз в N секунд.
+DEDUP_WINDOW_SEC = 20 * 60
 
 
 MIX_CONTRACTS = ("MXZ6@RTSX", "MXH7@RTSX", "MXM7@RTSX", "MXU7@RTSX", "MXZ7@RTSX")
@@ -90,6 +96,62 @@ def telegram_send(text: str) -> bool:
             return resp.status == 200
     except Exception:  # noqa: BLE001 - уведомление не должно ломать отчёт
         return False
+
+
+def parse_quote_ts(raw) -> datetime | None:
+    """Метка котировки Finam (ISO, обычно с Z) -> aware datetime UTC."""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw)[:19] + "+00:00")
+    except ValueError:
+        return None
+
+
+def newest_quote_age(timestamps, now: datetime | None = None) -> float | None:
+    """Возраст самой свежей котировки в секундах; None — если меток нет."""
+    moments = [m for m in (parse_quote_ts(t) for t in timestamps) if m is not None]
+    if not moments:
+        return None
+    now = now or datetime.now(timezone.utc)
+    return max(0.0, (now - max(moments)).total_seconds())
+
+
+def report_fingerprint(report_text: str) -> str:
+    """Отпечаток отчёта без строки-заголовка со временем: он меняется при каждом прогоне."""
+    body = "\n".join(report_text.splitlines()[1:])
+    return hashlib.sha1(body.encode("utf-8")).hexdigest()
+
+
+def telegram_decision(
+    report_text: str,
+    quote_age: float | None,
+    state_path: Path = TELEGRAM_STATE,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Стоит ли отправлять свод в Telegram. (True, причина) — отправить."""
+    now = now or datetime.now(timezone.utc)
+    if quote_age is not None and quote_age > STALE_AFTER_SEC:
+        return False, f"рынок закрыт, данные {int(quote_age // 60)} мин назад"
+    fingerprint = report_fingerprint(report_text)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if state.get("fingerprint") == fingerprint:
+        last = parse_quote_ts(state.get("sent_at"))
+        if last is not None and (now - last).total_seconds() < DEDUP_WINDOW_SEC:
+            return False, "такой же отчёт уже отправлен недавно"
+    return True, "отправка"
+
+
+def remember_telegram_send(report_text: str, state_path: Path = TELEGRAM_STATE) -> None:
+    state = {"fingerprint": report_fingerprint(report_text), "sent_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def portfolio_block(client: FinamClient) -> tuple[list[str], dict]:
@@ -291,6 +353,7 @@ def render_telegram(result: dict, port_lines: list[str], portfolio: dict, trade_
 def main() -> int:
     parser = argparse.ArgumentParser(description="Часовой анализ рынка и портфеля")
     parser.add_argument("--no-telegram", action="store_true")
+    parser.add_argument("--force", action="store_true", help="отправить в Telegram даже при закрытом рынке/дубле")
     parser.add_argument("--no-autotrade", action="store_true", help="только анализ, без сделки")
     parser.add_argument("--top", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=25.0)
@@ -332,12 +395,14 @@ def main() -> int:
         "| Тикер | Название | Цена | Δ днём | Объём |",
         "|---|---|---|---|---|",
     ]
+    quote_ts: list = []
     for sym, label in futures_candidates:
         try:
             q = client.quote(sym) or {}
             last = num(q.get("last"))
             if last is None:
                 continue  # тикер не отдает котировку — выкидываем из отчёта
+            quote_ts.append(q.get("timestamp"))
             chg = num(q.get("change"))
             vol = num(q.get("volume"))
             futures_lines.append(f"| {sym} | {label} | {last} | {chg} | {vol} |")
@@ -351,8 +416,18 @@ def main() -> int:
     print(report)
 
     if not args.no_telegram:
-        ok = telegram_send(render_telegram(result, port_lines, portfolio, trade_text))
-        print(f"telegram: {'отправлено' if ok else 'не отправлено'}")
+        text = render_telegram(result, port_lines, portfolio, trade_text)
+        if args.force:
+            allowed, reason = True, "принудительно (--force)"
+        else:
+            allowed, reason = telegram_decision(text, newest_quote_age(quote_ts))
+        if allowed:
+            ok = telegram_send(text)
+            if ok:
+                remember_telegram_send(text)
+            print(f"telegram: {'отправлено' if ok else 'не отправлено'}")
+        else:
+            print(f"telegram: пропуск ({reason})")
     return 0
 
 
