@@ -40,6 +40,7 @@
 | `generate_analysis_report.py` | Часовой отчёт: портфель Финама, защита SL/TP, кандидаты, поток; Markdown + Telegram |
 | `evening_report.py` | Отчёты 06:50 и 19:00: открытые позиции с числом дней в позиции, закрытые за день/предыдущий день (FIFO по сделкам); комиссия — факт из `/transactions`; Markdown + Telegram |
 | `trade_journal.py` | Журнал состоявшихся сделок (cron 19:05): FIFO-пары, сетап, комиссия, net; `/opt/app/scripts/analysis/trade_journal.csv` и `.md` |
+| `trade_metrics.py` | Метрики Пантеона (cron 5 мин): equity/кэш/PnL/позиции/заявки, доступность Finam и ATR-отчёта, свежесть cron-задач → `/srv/pantheon/metrics/trade.prom` |
 | `autotrade.py` | Правило автоторговли: до 50 сделок в день, нагрузка <95% → сделки на 10% депозита |
 | `trailing.py` | Трейлинг-стоп: подтягивает SL за лучшей ценой с отступом в пунктах (0.3 = 30 пп) и шагом сдвига, вниз не двигает |
 | `confirm_trade.py`, `confirm_trade_rest.py` | ⛔ Legacy T-Инвест-исполнение — заблокировано, оставлено только как справка |
@@ -66,6 +67,21 @@ Finam REST ──►  pretrade (лимиты) ──► заявка / SL-TP    
 - `finam.env` — `FINAM_SECRET_TOKEN` (обмен на JWT через `POST /v1/sessions`)
 - `tinvest.env` — токены T-Invest (только данные)
 - MOEX ISS — публичный, без токена
+
+## Мониторинг в Пантеоне
+
+Торговый контур включён в `/srv/pantheon` (Prometheus + Alertmanager + Grafana):
+
+- `trade_metrics.py` по cron каждые 5 минут пишет `/srv/pantheon/metrics/trade.prom`;
+- `veles-host` (node_exporter) читает его textfile-коллектором и отдаёт Симарглу
+  как метрики `trade_*` (equity, кэш, PnL, позиции, заявки, доступность Finam
+  и ATR-отчёта, возраст результатов cron-задач, итоги журнала);
+- алерты — `rules/trading.rules.yml` (API/сервис недоступен, метрики устарели,
+  отчёт или журнал не обновились за 26 часов, просадка equity >10% за 7 дней);
+- дашборд Grafana — «Торговля — realTrade» (`/d/trading-overview`).
+
+Уведомления Alertmanager пока выводятся только в его UI (`:9093`): Telegram-приёмник
+в `alertmanager.yml` закомментирован.
 
 ## Быстрые команды
 
