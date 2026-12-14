@@ -16,7 +16,7 @@ import json
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,9 @@ OUT = Path("/opt/app/scripts/analysis")
 TELEGRAM_CONF = Path("/opt/app/telegram.local.json")
 MSK = ZoneInfo("Europe/Moscow")
 DEFAULT_DAYS = 120
+TRADES_LIMIT = 1000  # API отдаёт не больше 1000 сделок на запрос
+SPLIT_FLOOR = timedelta(hours=1)  # мельче не дробим: защита от лавины запросов
+FUTURES_SUFFIX = "@RTSX"
 
 
 @dataclass
@@ -34,6 +37,7 @@ class Lot:
     qty: float
     price: float
     ts: datetime | None
+    order_id: str | None = None
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -43,20 +47,50 @@ def _parse_ts(value: str) -> datetime | None:
         return None
 
 
+def _request_trades(client: FinamClient, start: datetime, end: datetime) -> list[dict]:
+    query = urllib.parse.urlencode({
+        "interval.startTime": start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "interval.endTime": end.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit": str(TRADES_LIMIT),
+    })
+    return client.request(
+        "GET", f"/accounts/{client.account_id}/trades?{query}"
+    ).get("trades") or []
+
+
+def _fetch_range(client: FinamClient, start: datetime, end: datetime) -> list[dict]:
+    """Забирает сделки за интервал, дробя его при упоре в лимит 1000.
+
+    Одна крупная заявка может дать сотни частичных исполнений (AKGP: 975
+    сделок в одном окне) — тогда API молча обрезает историю, FIFO теряет
+    более ранние покупки и считает их по нулевой цене. Поэтому интервал
+    рекурсивно делится пополам, пока ответ не станет меньше лимита.
+    """
+    rows = _request_trades(client, start, end)
+    if len(rows) >= TRADES_LIMIT and (end - start) > SPLIT_FLOOR:
+        mid = start + (end - start) / 2
+        return _fetch_range(client, start, mid) + _fetch_range(client, mid, end)
+    return rows
+
+
 def fetch_trades(client: FinamClient, days: int = DEFAULT_DAYS) -> list[dict]:
     """Сделки счёта за период в хронологическом порядке (API отдаёт новые первыми)."""
     now = datetime.now(MSK)
     start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    query = urllib.parse.urlencode({
-        "interval.startTime": start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "interval.endTime": now.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "limit": "1000",
-    })
-    raw = client.request(
-        "GET", f"/accounts/{client.account_id}/trades?{query}"
-    ).get("trades") or []
+    raw = _fetch_range(client, start, now)
+
+    unique: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        trade_id = item.get("trade_id")
+        if trade_id:
+            if trade_id in seen:
+                continue
+            seen.add(trade_id)
+        unique.append(item)
+
     trades = []
-    for t in raw:
+    for t in unique:
         ts = _parse_ts(t.get("timestamp", ""))
         qty = num(t.get("size"))
         price = num(t.get("price"))
@@ -68,9 +102,37 @@ def fetch_trades(client: FinamClient, days: int = DEFAULT_DAYS) -> list[dict]:
             "side": (t.get("side") or "").replace("SIDE_", ""),
             "qty": float(qty),
             "price": float(price),
+            "order_id": t.get("order_id"),
+            "comment": t.get("comment") or "",
         })
     trades.sort(key=lambda t: t["ts"])
     return trades
+
+
+def _rub(change: dict) -> float:
+    return float(change.get("units") or 0) + float(change.get("nanos") or 0) / 1e9
+
+
+def fetch_commission(client: FinamClient, day: date) -> float | None:
+    """Фактическая брокерская комиссия за день из /transactions.
+
+    None — если эндпоинт недоступен: тогда отчёт откатывается к оценке.
+    """
+    start = datetime.combine(day, time.min, tzinfo=MSK)
+    end = start + timedelta(days=1)
+    query = urllib.parse.urlencode({
+        "interval.startTime": start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "interval.endTime": end.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit": "1000",
+    })
+    try:
+        rows = client.request(
+            "GET", f"/accounts/{client.account_id}/transactions?{query}"
+        ).get("transactions") or []
+    except Exception:  # noqa: BLE001 - отчёт не должен падать из-за комиссий
+        return None
+    return round(sum(-_rub(r["change"]) for r in rows if r.get("category") == "COMMISSION"), 2)
+
 
 
 def match_fifo(trades: list[dict]) -> tuple[dict[str, list[Lot]], list[dict]]:
@@ -80,7 +142,9 @@ def match_fifo(trades: list[dict]) -> tuple[dict[str, list[Lot]], list[dict]]:
     for t in trades:
         sym = t["symbol"]
         if t["side"] == "BUY":
-            lots.setdefault(sym, []).append(Lot(t["qty"], t["price"], t["ts"]))
+            lots.setdefault(sym, []).append(
+                Lot(t["qty"], t["price"], t["ts"], t.get("order_id"))
+            )
             continue
         if t["side"] != "SELL":
             continue
@@ -97,6 +161,8 @@ def match_fifo(trades: list[dict]) -> tuple[dict[str, list[Lot]], list[dict]]:
                 "sell": t["price"],
                 "buy_ts": lot.ts,
                 "sell_ts": t["ts"],
+                "buy_order_id": lot.order_id,
+                "sell_order_id": t.get("order_id"),
                 "pnl": (t["price"] - lot.price) * take,
                 "days": days,
             })
@@ -113,6 +179,8 @@ def match_fifo(trades: list[dict]) -> tuple[dict[str, list[Lot]], list[dict]]:
                 "sell": t["price"],
                 "buy_ts": None,
                 "sell_ts": t["ts"],
+                "buy_order_id": None,
+                "sell_order_id": t.get("order_id"),
                 "pnl": None,
                 "days": None,
             })
@@ -187,8 +255,19 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
     )
     realized = sum(d["pnl"] for d in closed_today.values() if d["has_pnl"])
     turnover = sum(d["buy_sum"] + d["sell_sum"] for d in closed_today.values())
+    stock_turnover = sum(
+        d["buy_sum"] + d["sell_sum"] for s, d in closed_today.items()
+        if not s.endswith(FUTURES_SUFFIX)
+    )
     commission_pct = float(load_config().get("commission_pct") or 0.075)
-    commission = turnover * commission_pct / 100.0
+    actual_commission = fetch_commission(client, closed_day)
+    if actual_commission is not None:
+        commission = actual_commission
+        commission_source = "факт"
+    else:
+        # фьючерсы считаются не по проценту от оборота, поэтому в оценку не входят
+        commission = stock_turnover * commission_pct / 100.0
+        commission_source = "оценка"
     unrealized = sum(p["pnl"] for p in positions)
 
     if closed_day == now.date():
@@ -206,6 +285,8 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
         "closed": sorted(closed_today.values(), key=lambda d: d["symbol"]),
         "realized": realized,
         "commission": commission,
+        "commission_source": commission_source,
+        "turnover": turnover,
         "unrealized": unrealized,
     }
 
@@ -254,12 +335,15 @@ def render_markdown(r: dict) -> str:
     if not r["closed"]:
         lines.append("| — | — | — | — | — | — |")
 
+    comm_label = "комиссия брокера" if r.get("commission_source") == "факт" else "комиссия ≈"
     lines += [
         "",
-        f"Реализовано за день: {r['realized']:+.2f} ₽; комиссия ≈ {r['commission']:.2f} ₽; "
+        f"Реализовано за день: {r['realized']:+.2f} ₽; {comm_label} {r['commission']:.2f} ₽; "
         f"нереализовано: {r['unrealized']:+.2f} ₽",
         f"Данные: Finam REST (сделки счёта, FIFO), {r['generated_at']}.",
     ]
+    if any(not c["has_pnl"] for c in r["closed"]):
+        lines.append("⚠️ Часть продаж без найденной покупки в истории — PnL по ним не учтён.")
     return "\n".join(lines) + "\n"
 
 
@@ -290,12 +374,15 @@ def render_telegram(r: dict) -> str:
     if not r["closed"]:
         parts.append("• закрытых сделок нет")
 
+    comm_label = "комиссия брокера" if r.get("commission_source") == "факт" else "комиссия ≈"
     parts += [
         "",
-        f"Реализовано: <b>{r['realized']:+.2f} ₽</b> · комиссия ≈ {r['commission']:.2f} ₽ · "
+        f"Реализовано: <b>{r['realized']:+.2f} ₽</b> · {comm_label} {r['commission']:.2f} ₽ · "
         f"нереализовано: {r['unrealized']:+.2f} ₽",
         "<i>Дни в позиции — по фактическим сделкам Finam (FIFO).</i>",
     ]
+    if any(not c["has_pnl"] for c in r["closed"]):
+        parts.append("⚠️ Часть продаж без найденной покупки в истории — PnL по ним не учтён.")
     return "\n".join(parts)
 
 
