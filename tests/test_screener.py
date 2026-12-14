@@ -1,7 +1,7 @@
 """Тесты скоринга/плана скринера (без сети)."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -149,6 +149,84 @@ def test_screen_bounce_setup_from_density(monkeypatch):
     assert cand["plan"]["entry"] > 100.0         # вход чуть выше плотности
     assert cand["plan"]["entry"] > cand["plan"]["stop"]
     assert cand["is_fund"] is True               # SECTYPE=J -> фонд
+
+
+def test_screen_keeps_pinned_outside_top():
+    universe = [
+        _row(SECID="HOT", LAST=102.0, LASTTOPREVPRICE=3.0, HIGH=102.5, VALTODAY_RUR=900_000_000.0),
+        _row(SECID="PIN", LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, VALTODAY_RUR=400_000_000.0),
+    ]
+    history = {
+        t: [
+            {"TRADEDATE": f"2026-11-{d:02d}", "VALUE": 100_000_000, "HIGH": 103, "LOW": 99, "CLOSE": 101}
+            for d in range(10, 22)
+        ]
+        for t in ("HOT", "PIN")
+    }
+    result = screener.screen(
+        equity=100_000,
+        cash=100_000,
+        top=1,
+        now=datetime(2026, 11, 24, 12, 0, tzinfo=MSK),
+        universe=universe,
+        history=history,
+        pin={"PIN", "MISSING"},
+    )
+    tickers = [c["ticker"] for c in result["candidates"]]
+    assert tickers[0] == "HOT"
+    assert "PIN" in tickers                       # пин не вытесняется top=1
+    assert [c for c in result["candidates"] if c["ticker"] == "PIN"][0]["pinned"] is True
+    assert result["pin_missing"] == ["MISSING"]    # бумаги нет в универсуме
+
+
+def test_load_pins_ignores_expired(tmp_path):
+    cfg = tmp_path / "trade_config.json"
+    cfg.write_text(
+        '{"in_play": {"pinned": ['
+        '{"ticker": "YDEX", "until": "2026-12-20"},'
+        '{"ticker": "SBER", "until": "2026-12-01"}'
+        "]}}",
+        encoding="utf-8",
+    )
+    assert screener.load_pins(cfg, today=date(2026, 12, 14)) == {"YDEX"}
+    assert screener.load_pins(cfg, today=date(2026, 12, 25)) == set()
+
+
+def test_fetch_history_queries_each_ticker(monkeypatch):
+    calls = []
+
+    def fake_iss(path, **params):
+        sec = path.rsplit("/", 1)[-1].removesuffix(".json")
+        calls.append(sec)
+        return {
+            "history": {
+                "columns": ["SECID", "TRADEDATE", "VALUE", "HIGH", "LOW", "CLOSE"],
+                "data": [[sec, f"2026-11-{d:02d}", 1e8, 103, 99, 101] for d in range(10, 22)],
+            }
+        }
+
+    monkeypatch.setattr(screener, "_iss", fake_iss)
+    hist = screener.fetch_history(days=14, tickers=["SBER", "YDEX"])
+    assert calls == ["SBER", "YDEX"]            # по запросу на бумагу, не на весь рынок
+    assert set(hist) == {"SBER", "YDEX"}
+    assert len(hist["YDEX"]) == 12
+
+
+def test_screen_requests_history_only_for_liquid(monkeypatch):
+    universe = [
+        _row(SECID="GOOD", VALTODAY_RUR=500_000_000.0),
+        _row(SECID="TINY", VALTODAY_RUR=100_000.0),
+    ]
+    seen = {}
+
+    def fake_hist(**kwargs):
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(screener, "fetch_board", lambda board="TQBR": universe)
+    monkeypatch.setattr(screener, "fetch_history", fake_hist)
+    screener.screen(equity=100_000, cash=100_000, top=5)
+    assert seen["tickers"] == ["GOOD"]
 
 
 def test_size_position_respects_risk_and_cash():

@@ -305,10 +305,13 @@ def render(result: dict, port_lines: list[str], portfolio: dict, trade_text: str
         flow = c.get("flow")
         flow_txt = f"{flow['bias']:+.0f} ({flow['note']})" if flow else "—"
         lines.append(
-            f"| {i} | {c['ticker']} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
+            f"| {i} | {c['ticker']}{' 📌' if c.get('pinned') else ''} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
             f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
             f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} | {spread} | {flow_txt} |"
         )
+    if result.get("pin_missing"):
+        lines.append("")
+        lines.append("📌 не прошли фильтры: " + ", ".join(result["pin_missing"]))
     lines += [
         "",
         "Вход: пробой дневного максимума +0.1 ATR (breakout) либо текущая цена (pullback / bounce — отскок от плотности). "
@@ -341,7 +344,7 @@ def render_telegram(result: dict, port_lines: list[str], portfolio: dict, trade_
         flow = c.get("flow")
         flow_txt = f", поток {flow['bias']:+.0f}" if flow else ""
         parts.append(
-            f"{i}. <b>{c['ticker']}</b> {c['last']:.4g} ({c['chg']:+.2f}%), "
+            f"{i}. <b>{c['ticker']}</b>{' 📌' if c.get('pinned') else ''} {c['last']:.4g} ({c['chg']:+.2f}%), "
             f"RVOL {c['rvol']:.1f}×, ATR {c['atr_pct']:.1f}%{spread}{flow_txt}\n"
             f"   вход {p['entry']:.4g} / стоп {p['stop']:.4g} / цель {p['target']:.4g} "
             f"(R:R {p['rr']:.1f}, {p['lots']} лот)"
@@ -361,10 +364,25 @@ def main() -> int:
 
     client = FinamClient(timeout=args.timeout)
     port_lines, portfolio = portfolio_block(client)
-    result = screener.screen(equity=portfolio["equity"], cash=portfolio["cash"], top=args.top + 4)
+    result = screener.screen(
+        equity=portfolio["equity"],
+        cash=portfolio["cash"],
+        top=args.top + 4,
+        pin=screener.load_pins(),
+    )
     result["candidates"] = enrich_with_finam(client, result["candidates"])
     result["candidates"].sort(key=lambda c: c["score"], reverse=True)
-    result["candidates"] = result["candidates"][: args.top]
+    # Пин не должен выпасть при финальном срезе top: держим его отдельно.
+    head = result["candidates"][: args.top]
+    head_tickers = {c["ticker"] for c in head}
+    result["candidates"] = head + [
+        c for c in result["candidates"] if c.get("pinned") and c["ticker"] not in head_tickers
+    ]
+    # Пин мог отвалиться на проверке стакана Finam (широкий спред) — покажем это явно.
+    present = {c["ticker"] for c in result["candidates"]}
+    result["pin_missing"] = sorted(
+        set(result.get("pin_missing") or []) | (set(result.get("pinned") or []) - present)
+    )
 
     trade_text = None
     if not args.no_autotrade:

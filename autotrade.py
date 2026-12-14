@@ -478,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     account = client.account()
     equity = num(account.get("equity"), 0.0) or 0.0
     cash = client.cash_rub()
-    result_screen = screener.screen(equity=equity, cash=cash, top=args.top)
+    result_screen = screener.screen(equity=equity, cash=cash, top=args.top, pin=screener.load_pins())
     result_screen["candidates"] = enrich_candidates(client, result_screen["candidates"])
     result_screen["candidates"].sort(key=lambda c: c["score"], reverse=True)
     cfg = autotrade_cfg()

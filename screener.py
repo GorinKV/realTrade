@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -54,6 +55,38 @@ DEFAULTS: dict[str, float] = {
     "risk_pct": 0.5,                  # риск на сделку, % equity
     "commission_pct": 0.075,           # за сторону (проверено по отчёту Finam)
 }
+
+
+CONFIG_FILE = Path(__file__).resolve().with_name("trade_config.json")
+
+
+def load_pins(config_path: Path | str | None = None, today: date | None = None) -> set[str]:
+    """Тикеры, вручную добавленные в in play до даты until (включительно).
+
+    Блок trade_config.json: {"in_play": {"pinned": [{"ticker": "YDEX",
+    "until": "2026-12-20"}]}}. Просроченные записи игнорируются.
+    """
+    path = Path(config_path) if config_path else CONFIG_FILE
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    items = (cfg.get("in_play") or {}).get("pinned") or []
+    today = today or date.today()
+    pins: set[str] = set()
+    for item in items:
+        ticker = str(item.get("ticker") or "").upper().strip()
+        if not ticker:
+            continue
+        until = item.get("until")
+        if until:
+            try:
+                if date.fromisoformat(str(until)) < today:
+                    continue
+            except ValueError:
+                pass
+        pins.add(ticker)
+    return pins
 
 
 def _get(url: str, timeout: float = 20.0, retries: int = 3) -> dict:
@@ -104,19 +137,38 @@ def fetch_board(board: str = "TQBR") -> list[dict]:
     return merged
 
 
-def fetch_history(days: int = 14, board: str = "TQBR") -> dict[str, list[dict]]:
-    """Дневная история по всем бумагам режима за период (один запрос)."""
+def fetch_history(
+    days: int = 14, board: str = "TQBR", tickers: list[str] | None = None
+) -> dict[str, list[dict]]:
+    """Дневная история по бумагам режима за период.
+
+    Биржевой эндпоинт board/securities.json историю за диапазон не отдаёт —
+    только последнюю сессию, по 100 строк на страницу. Поэтому историю берём
+    по каждой бумаге отдельно; вызывающий код передаёт уже отфильтрованный
+    по ликвидности список, чтобы не делать сотни запросов.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     till = date.today()
-    frm = till - timedelta(days=days * 2 + 10)
-    doc = _iss(
-        f"/history/engines/stock/markets/shares/boards/{board}/securities.json",
-        **{"iss.only": "history", "from": frm.isoformat(), "till": till.isoformat()},
-    )
-    out: dict[str, list[dict]] = {}
-    for row in _block(doc, "history"):
-        out.setdefault(row["SECID"], []).append(row)
-    for rows in out.values():
+    frm = till - timedelta(days=days * 2 + 4)
+    if tickers is None:
+        tickers = [row["SECID"] for row in fetch_board(board)]
+    tickers = list(dict.fromkeys(tickers))
+
+    def one(secid: str) -> tuple[str, list[dict]]:
+        doc = _iss(
+            f"/history/engines/stock/markets/shares/boards/{board}/securities/{secid}.json",
+            **{"iss.only": "history", "from": frm.isoformat(), "till": till.isoformat()},
+        )
+        rows = _block(doc, "history")
         rows.sort(key=lambda r: r["TRADEDATE"])
+        return secid, rows
+
+    out: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for secid, rows in pool.map(one, tickers):
+            if rows:
+                out[secid] = rows
     return out
 
 
@@ -347,12 +399,31 @@ def screen(
     now: datetime | None = None,
     universe: list[dict] | None = None,
     history: dict[str, list[dict]] | None = None,
+    pin: set[str] | None = None,
 ) -> dict:
     cfg = {**DEFAULTS, **(cfg or {})}
     now = now or datetime.now(MSK)
     elapsed = session_fraction(now)
     rows = universe if universe is not None else fetch_board(board)
-    hist = history if history is not None else fetch_history(board=board)
+    if history is None:
+        # История — отдельный запрос на бумагу: сначала отсекаем неликвид,
+        # иначе на весь TQBR уходит больше 500 запросов к ISS.
+        liquid: list[str] = []
+        for row in rows:
+            if row.get("TRADINGSTATUS") not in (None, "T"):
+                continue
+            last = _f(row.get("LAST"))
+            if last is None or last < cfg["min_price"]:
+                continue
+            turnover = _f(row.get("VALTODAY_RUR")) or _f(row.get("VALTODAY")) or 0.0
+            if turnover < cfg["min_turnover_rub"]:
+                continue
+            if (_f(row.get("NUMTRADES"), 0) or 0) < cfg["min_trades"]:
+                continue
+            liquid.append(row["SECID"])
+        hist = fetch_history(board=board, tickers=liquid)
+    else:
+        hist = history
 
     advancers = decliners = 0
     up2 = down2 = 0
@@ -433,6 +504,18 @@ def screen(
 
     candidates.sort(key=lambda c: c["score"], reverse=True)
     weak.sort(key=lambda c: c["score"], reverse=True)
+    # Ручные «in play» на неделю: не вытесняются из top по score.
+    pins = {p.upper() for p in (pin or set())}
+    found = {c["ticker"] for c in candidates}
+    selected = candidates[:top]
+    chosen = {c["ticker"] for c in selected}
+    for cand in candidates:
+        if cand["ticker"] in pins and cand["ticker"] not in chosen:
+            selected.append(cand)
+            chosen.add(cand["ticker"])
+    for cand in selected:
+        if cand["ticker"] in pins:
+            cand["pinned"] = True
     return {
         "generated_at": now.strftime("%Y-%m-%d %H:%M MSK"),
         "elapsed": round(elapsed, 2),
@@ -444,7 +527,9 @@ def screen(
             "turnover_rub": total_turnover,
             "breadth": round(advancers / (advancers + decliners) * 100, 1) if advancers + decliners else 0.0,
         },
-        "candidates": candidates[:top],
+        "candidates": selected,
+        "pinned": sorted(pins),
+        "pin_missing": sorted(pins - found),
         "weak": weak[:5],
         "universe": len(rows),
     }
@@ -468,10 +553,13 @@ def render_markdown(result: dict) -> str:
     for i, c in enumerate(result["candidates"], 1):
         p = c["plan"]
         lines.append(
-            f"| {i} | {c['ticker']} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
+            f"| {i} | {c['ticker']}{' 📌' if c.get('pinned') else ''} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
             f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
             f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} |"
         )
+    if result.get("pin_missing"):
+        lines.append("")
+        lines.append("📌 не прошли фильтры и не попали в in play: " + ", ".join(result["pin_missing"]))
     if result.get("weak"):
         lines.append("")
         lines.append(
