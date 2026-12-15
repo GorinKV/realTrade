@@ -504,3 +504,64 @@ def test_rearm_skips_futures(monkeypatch):
     )
     assert control_positions.rearm_limit_stops(client) == set()
     assert client.placed == [] and client.canceled == []
+
+
+# -- трейлинг фьючерсов шагами: Si 100 пп, BR 10 пп -------------------------
+
+def _fut_cfg_trail(points=400, step=100):
+    return {"futures_stops": {"SI": points}, "futures_trail": {"SI": step}}
+
+
+def test_futures_trailing_moves_stop_by_step(monkeypatch):
+    """Шорт Si, прибыль 500 пп = 1R + один шаг 100 пп: стоп уходит на вход − 100."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg_trail())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82039.0, 500.0)])
+    assert control_positions.manage_futures(client) == {"SIZ6@RTSX"}
+    p = client.placed[0]
+    assert p["side"] == "SIDE_BUY"
+    assert p["sl"] == 82439.0     # вход − 100 пп
+    assert p["tp"] == 81739.0     # вход − 2R
+    assert "трейлинг 1×100" in p["comment"]
+
+
+def test_futures_trailing_long_moves_stop_up(monkeypatch):
+    """Лонг Si, прибыль 700 пп = 1R + три шага: стоп на вход + 300."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg_trail())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", 1, 82539.0, 83239.0, 700.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["side"] == "SIDE_SELL"
+    assert p["sl"] == 82839.0
+    assert p["tp"] == 83339.0
+
+
+def test_futures_trailing_does_not_loosen_on_pullback(monkeypatch):
+    """Цена откатилась к безубытку — пройденный уровень стопа не отодвигается."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg_trail())
+    client = FakeClient(
+        positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82139.0, 400.0)],
+        orders=[_sl_order("SIZ6@RTSX", 1, 82439.0, side="SIDE_BUY", tp=81739.0)],
+    )
+    assert control_positions.manage_futures(client) == set()
+    assert client.placed == [] and client.canceled == []
+
+
+def test_futures_br_trailing_step_is_10_points(monkeypatch):
+    """BR: шаг 10 пп = 0.10. Шорт 84.46, прибыль 0.70 (1R 0.30 + 4 шага)."""
+    cfg = {"futures_stops": {"BR": 30}, "futures_trail": {"BR": 10}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    client = FakeClient(positions=[_pos("BRF7@RTSX", -1, 84.46, 83.76, 70.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["sl"] == 84.06      # вход − 0.40
+    assert p["tp"] == 83.86      # вход − 0.60 (2R)
+
+
+def test_futures_without_trail_block_keeps_breakeven_only(monkeypatch):
+    """Нет блока futures_trail — работает только правило безубытка."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 81839.0, 700.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["sl"] == 82539.0    # безубыток, шагов трейлинга нет
+    assert p["tp"] == 81739.0    # вход − 2R

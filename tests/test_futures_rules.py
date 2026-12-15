@@ -44,3 +44,32 @@ def test_stop_offset_converts_ticks_to_price():
     sl, tp = futures_rules.levels(84.46, futures_rules.stop_offset(30, 0.01), short=True)
     assert round(sl, 2) == 84.76
     assert round(tp, 2) == 84.01
+
+
+# -- трейлинг шагами: Si 100 пп, BR 10 пп (правило владельца 15.12.2026) -----
+
+CFG_TRAIL = {"futures_stops": {"SI": 400, "BR": 30},
+             "futures_trail": {"SI": 100, "BR": 10}}
+
+
+def test_trail_step_by_family():
+    assert futures_rules.trail_step(CFG_TRAIL, "SiZ6@RTSX") == 100
+    assert futures_rules.trail_step(CFG_TRAIL, "BRF7@RTSX") == 10
+    assert futures_rules.trail_step(CFG_TRAIL, "NGZ6@RTSX") is None
+    assert futures_rules.trail_step({}, "SiZ6@RTSX") is None
+
+
+def test_trail_shift_counts_steps_after_breakeven():
+    # Si: 1R = 400 пп, шаг 100 пп
+    assert futures_rules.trail_shift(300, 400, 100) == 0    # до безубытка
+    assert futures_rules.trail_shift(400, 400, 100) == 0    # ровно 1R
+    assert futures_rules.trail_shift(450, 400, 100) == 0    # неполный шаг
+    assert futures_rules.trail_shift(500, 400, 100) == 100
+    assert futures_rules.trail_shift(799, 400, 100) == 300
+    assert futures_rules.trail_shift(800, 400, 100) == 400
+    assert futures_rules.trail_shift(900, 400, 0) == 0      # шаг выключен
+
+
+def test_trail_shift_br_handles_float_error():
+    """BR: 0.70 − 0.30 — в double это 0.39999999999999997, но шагов ровно 4."""
+    assert futures_rules.trail_shift(0.70, 0.30, 0.10) == 0.40

@@ -6,6 +6,10 @@
 
 Когда прибыль достигает размера стопа, стоп переносится в безубыток, а тейк
 сдвигается на половину переноса: 1.5R + 0.5R = 2R от входа.
+
+Дальше стоп ведётся трейлингом шагами — правило владельца 15.12.2026:
+`trade_config.json` → `futures_trail`: Si — 100 пп, BR — 10 пп. Каждый шаг
+прибыли сверх 1R сдвигает стоп на шаг в сторону прибыли; назад стоп не идёт.
 """
 from __future__ import annotations
 
@@ -19,20 +23,44 @@ def stop_points(cfg: dict | None, symbol: str) -> float | None:
 
     Ключ конфига — тикер или его начало: «SIZ6» для SiZ6, «BR» для любого BR*.
     """
-    stops = (cfg or {}).get("futures_stops") or {}
+    return _family_value((cfg or {}).get("futures_stops"), symbol)
+
+
+def trail_step(cfg: dict | None, symbol: str) -> float | None:
+    """Шаг трейлинга в пунктах цены (после переноса стопа в безубыток).
+
+    Правило владельца 15.12.2026: Si — 100 пп, BR — 10 пп.
+    """
+    return _family_value((cfg or {}).get("futures_trail"), symbol)
+
+
+def _family_value(block: dict | None, symbol: str) -> float | None:
+    """Число из блока конфига по семейству контракта (SI, BR, …)."""
     ticker = (symbol or "").split("@")[0].upper()
-    for key, value in stops.items():
+    for key, value in (block or {}).items():
         if str(key).startswith("_"):
             continue
         k = str(key).upper()
         if ticker == k or ticker.startswith(k):
             try:
-                pts = float(value)
+                found = float(value)
             except (TypeError, ValueError):
                 continue
-            if pts > 0:
-                return pts
+            if found > 0:
+                return found
     return None
+
+
+def trail_shift(profit: float, be_at: float, step: float) -> float:
+    """Смещение стопа от входа шагами трейлинга (0 — двигать ещё рано).
+
+    profit — прибыль в единицах цены, be_at — момент безубытка (1R),
+    step — шаг трейлинга. Каждый целый шаг сверх безубытка сдвигает стоп.
+    """
+    if step <= 0 or profit < be_at:
+        return 0.0
+    steps = int((profit - be_at + 1e-9) // step)
+    return steps * step if steps > 0 else 0.0
 
 
 def stop_offset(points: float, tick: float) -> float:

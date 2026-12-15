@@ -314,8 +314,15 @@ def manage_futures(c: FinamClient) -> set[str]:
         tick = _tick_size(c, sym)
         offset = futures_rules.stop_offset(points, tick)
         profit = (entry - last) if short else (last - entry)
-        be = profit >= offset * FUTURES_BE_R - 1e-9
+        be_at = offset * FUTURES_BE_R
+        be = profit >= be_at - 1e-9
         sl_target, tp_target = futures_rules.levels(entry, offset, short, breakeven=be)
+        step_pts = futures_rules.trail_step(cfg, sym)
+        step = futures_rules.stop_offset(step_pts, tick) if step_pts else 0.0
+        shift = futures_rules.trail_shift(profit, be_at, step) if step else 0.0
+        if shift > 0:
+            # шаг прибыли сверх 1R — стоп на шаг ближе, тейк остаётся на 2R
+            sl_target = entry - shift if short else entry + shift
         sl_target = futures_rules.align(sl_target, tick)
         tp_target = futures_rules.align(tp_target, tick)
         orders = [o for o in orders_map.get(sym, []) if _order_side(o) == want]
@@ -325,6 +332,9 @@ def manage_futures(c: FinamClient) -> set[str]:
                   else max((o["sl"] for o in orders if o["sl"] > 0), default=0.0))
         cur_tp = (min((o["tp"] for o in orders if o["tp"] > 0), default=0.0) if short
                   else max((o["tp"] for o in orders if o["tp"] > 0), default=0.0))
+        if covered_sl == volume and cur_sl:
+            # трейлинг только ужесточает: откат цены не отодвигает стоп назад
+            sl_target = min(cur_sl, sl_target) if short else max(cur_sl, sl_target)
         sl_ok = covered_sl == volume and abs(cur_sl - sl_target) <= tick / 2 + 1e-9
         tp_ok = covered_tp == volume and abs(cur_tp - tp_target) <= tick / 2 + 1e-9
         if sl_ok and tp_ok:
@@ -332,8 +342,14 @@ def manage_futures(c: FinamClient) -> set[str]:
         old = [o for o in orders if (o["sl"] > 0 or o["tp"] > 0) and o.get("order_id")]
         for o in old:
             c.cancel_order(o["order_id"])
-        comment = (f"фьючерс: прибыль {profit:.0f} пп ≥ {points:g} — SL в безубыток, TP 2R"
-                   if be else f"фьючерс: SL {points:g} пп, TP 1.5R")
+        if shift > 0:
+            comment = (f"фьючерс: трейлинг {shift / step:.0f}×{step_pts:g} пп "
+                       f"(прибыль {profit:.0f} пп) — SL {sl_target:g}, TP 2R")
+        elif be:
+            comment = (f"фьючерс: прибыль {profit:.0f} пп ≥ {points:g} — "
+                       f"SL в безубыток, TP 2R")
+        else:
+            comment = f"фьючерс: SL {points:g} пп, TP 1.5R"
         if _place_protection(c, sym, volume, last, sl_target, tp_target, comment, side=want):
             touched.add(sym)
         else:
