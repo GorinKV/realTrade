@@ -33,7 +33,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `/srv/pantheon/rules/trading.rules.yml` | 7 алертов торгового контура |
 | `/srv/pantheon/grafana/dashboards/trading.json` | дашборд «Торговля — realTrade», uid `trading-overview` |
 | `/srv/pantheon/alertmanager.yml` | маршрут `service="trading"` → Telegram, остальное → UI |
-| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py` |
+| `control_positions.heartbeat` | отметка успешного прогона `control_positions.py` (JSON: время, счёт, позиции, заявки) |
+| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `*/10 … control_positions.py`; `20 * * * * … generate_analysis_report.py` |
 
 ## Метрики
 
@@ -56,6 +57,14 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `trade_orders_active` | число активных заявок |
 | `trade_position_value_rub{symbol}` | стоимость позиции, ₽ |
 | `trade_position_pnl_rub{symbol}` | PnL позиции, ₽ |
+| `trade_positions_protected` | позиции, полностью покрытые стоп-лоссом (`quantity_sl` ≥ размера позиции) |
+| `trade_positions_unprotected` | позиции без стопа **или** с частичным покрытием |
+| `trade_positions_partial` | позиции, где стоп закрывает только часть объёма |
+
+Защита считается по активным SLTP-заявкам: суммируется `quantity_sl` по бумаге
+(суффикс площадки отбрасывается, `SBER` = `SBER@MISX`), тейк-профит защитой не
+считается. Позиция с частичным покрытием попадает и в `partial`, и в
+`unprotected`: остаток без стопа — риск, а не защита.
 
 ### Задачи и сервисы
 
@@ -69,6 +78,37 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `trade_http_latency_seconds{target}` | время ответа ATR-сервиса |
 | `trade_exporter_last_run_timestamp_seconds` | когда сам экспортёр последний раз отработал |
 
+### Живость торговых сервисов и MCP
+
+| Метрика | Смысл |
+|---|---|
+| `trade_service_up{component="stops"}` | 1, если `control_positions.heartbeat` моложе 25 минут |
+| `trade_service_up{component="analysis"}` | 1, если `analysis_latest.md` моложе 2 часов |
+| `trade_service_age_seconds{component}` | возраст доказательства жизни, сек |
+| `trade_mcp_up{target="finam"}` | HTTPS-шлюз `https://ai.finam.ru/mcp` отвечает |
+| `trade_mcp_up{target="tbank"}` | локальный `tinvest-mcp` стартует и отвечает на `initialize` |
+| `trade_mcp_latency_seconds{target}` | длительность пробы MCP, сек |
+
+Как устроены пробы:
+
+- **Стопы.** `control_positions.py` (cron каждые 10 минут) в конце успешного
+  прогона пишет `control_positions.heartbeat`. Порог 25 минут = два пропуска
+  подряд; падение посередине прогона оставляет старый файл, и плитка гаснет.
+- **Анализ и сделки.** `generate_analysis_report.py` (cron в :20 каждый час)
+  перезаписывает `analysis_latest.md`; порог 2 часа = один пропуск прощаем,
+  два подряд — нет.
+- **MCP Финама.** `GET https://ai.finam.ru/mcp`; ответ 401/403 — нормальный
+  признак жизни (шлюз требует OAuth-токен), «нет» ставится только при сетевой
+  ошибке или 5xx.
+- **MCP Т-Банка.** Экспортёр запускает `/home/kvg/tinvest-mcp/.venv/bin/tinvest-mcp`
+  дочерним процессом с теми же `TINVEST_MCP_CONFIG` / `.env` / state-dir, что и
+  OpenCode, отправляет JSON-RPC `initialize` и ждёт ответ до 12 с. После ответа
+  процесс гасится. Проба занимает ~3–8 с, поэтому весь экспортёр идёт ~10 с.
+
+Метрики с лейблом `component` (а не `service`) намеренно: `service="trading"` —
+константный лейбл всех торговых метрик, второй лейбл `service` сделал бы
+экспозицию невалидной (дубль имени лейбла).
+
 ### Журнал сделок
 
 | Метрика | Смысл |
@@ -81,6 +121,21 @@ textfile-коллектором. Это дешевле и надёжнее от�
 Журнал обновляется cron-задачей в 19:05, поэтому «последний день» — это
 последняя завершённая сессия, а не текущая.
 
+## Дашборд «Обзор Пантеона»
+
+`grafana/dashboards/pantheon-overview.json`, uid `pantheon-overview`.
+Раскладка сверху вниз:
+
+| Ряд | Панели |
+|---|---|
+| 1 | «Дыхание Пантеона» (все цели `up`) и запросы к шлюзу Перуна |
+| 2 | счёт: equity, свободный кэш, текущая прибыль, сделки защищены/без стопа |
+| 3 | живость: MCP Finam, MCP T-Bank, стопы и трейлинг, анализ и сделки |
+| 4 | занятая память сервера и живость каналов Стрибога |
+| 5 | загрузка CPU и свободное место на корне |
+
+Плитки живости окрашивают фон: зелёный `ЖИВ`, красный `НЕТ`.
+
 ## Алерты (`rules/trading.rules.yml`)
 
 | Алерт | Условие | Severity | Что значит |
@@ -92,6 +147,10 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeEveningReportStale` | возраст `evening_report` > 26 ч, 30 мин | warning | пропущены оба запуска 06:50/19:00 |
 | `TradeJournalStale` | возраст `trade_journal` > 26 ч, 30 мин | warning | cron 19:05 не отработал |
 | `TradeEquityDrawdown7d` | `equity / max_over_time(equity[7d]) < 0.9` 15 мин | warning | просадка портфеля больше 10% за неделю |
+| `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
+| `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |
+| `TradeStopsServiceStale` | `trade_service_up{component="stops"} == 0` 10 мин | critical | стопы/трейлинг не переставляются — позиции могут остаться без защиты |
+| `TradeAnalysisServiceStale` | `trade_service_up{component="analysis"} == 0` 30 мин | warning | анализ и автоторговля стоят: новые сделки не открываются |
 
 Порог 26 часов выбран намеренно: отчёт строится дважды в сутки, поэтому
 одиночный сбой не должен поднимать тревогу, а два подряд — должны.
@@ -111,6 +170,11 @@ textfile-коллектором. Это дешевле и надёжнее от�
 # экспортёр и файл
 /opt/app/venv/bin/python3 /home/kvg/realTrade/trade_metrics.py
 curl -s http://127.0.0.1:9101/metrics | grep '^trade_' | head
+
+# плитки счёта и живости
+grep -E '^trade_(mcp|service|positions_protected|positions_unprotected)' \
+  /srv/pantheon/metrics/trade.prom
+cat /home/kvg/realTrade/control_positions.heartbeat
 
 # Prometheus видит метрики и правила
 curl -s --get --data-urlencode 'query=trade_equity_rub' http://localhost:9090/api/v1/query

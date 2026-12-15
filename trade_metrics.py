@@ -11,11 +11,14 @@ systemd-юнитов и время последнего успешного за�
 from __future__ import annotations
 
 import csv
+import json
 import os
+import select
 import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -38,6 +41,25 @@ JOBS = {
 SERVICES = ("atr-report", "universal-bot")
 ATR_URL = "https://127.0.0.1:9443/docs"
 
+# --- торговые сервисы: heartbeat-файлы и допустимое отставание ---
+# control_positions.py ставит/трейлит стопы по cron каждые 10 минут
+# (два пропуска подряд = 20+ минут, поэтому порог 25 минут).
+CONTROL_HEARTBEAT = BASE / "control_positions.heartbeat"
+STOPS_MAX_AGE = 25 * 60
+# generate_analysis_report.py (анализ + автоторговля) ходит раз в час,
+# один пропуск не должен тушить плитку, поэтому 2 часа.
+ANALYSIS_MAX_AGE = 2 * 3600
+
+# --- MCP-серверы ---
+FINAM_MCP_URL = "https://ai.finam.ru/mcp"
+TINVEST_MCP_BIN = Path("/home/kvg/tinvest-mcp/.venv/bin/tinvest-mcp")
+TINVEST_MCP_ENV = {
+    "TINVEST_MCP_CONFIG": "/home/kvg/.config/tinvest-mcp/config.toml",
+    "TINVEST_MCP_ENV_FILE": "/home/kvg/.config/tinvest-mcp/.env",
+    "TINVEST_MCP_STATE_DIR": "/home/kvg/.local/state/tinvest-mcp",
+}
+
+
 LBL = 'mythos="veles",service="trading"'
 
 
@@ -49,6 +71,43 @@ def fnum(value) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _norm_symbol(symbol: str) -> str:
+    """SBER@MISX и SBER — одна и та же бумага: суффикс площадки отбрасываем."""
+    return (symbol or "").split("@", 1)[0].strip().upper()
+
+
+def protection_counts(positions, orders) -> dict[str, int]:
+    """Сколько открытых позиций закрыто стопом полностью, частично и никак.
+
+    Считаем только SLTP-заявки с quantity_sl > 0: тейк-профит защитой не
+    считается. Позиция с частичным покрытием попадает и в "partial", и в
+    "unprotected": остаток без стопа — это риск, а не защита.
+    """
+    covered: dict[str, float] = {}
+    for order in orders or []:
+        sltp = order.get("sltp_order") or {}
+        symbol = _norm_symbol(sltp.get("symbol") or "")
+        qty = abs(fnum(sltp.get("quantity_sl")))
+        if symbol and qty > 0:
+            covered[symbol] = covered.get(symbol, 0.0) + qty
+
+    stats = {"protected": 0, "partial": 0, "unprotected": 0}
+    for position in positions or []:
+        volume = abs(fnum(position.get("quantity")))
+        if volume <= 0:
+            continue
+        have = covered.get(_norm_symbol(position.get("symbol") or ""), 0.0)
+        if have >= volume:
+            stats["protected"] += 1
+        elif have > 0:
+            stats["partial"] += 1
+            stats["unprotected"] += 1
+        else:
+            stats["unprotected"] += 1
+    return stats
+
 
 
 class Metrics:
@@ -127,6 +186,24 @@ def collect_finam(m: Metrics) -> None:
             {p.get("symbol", "?"): fnum(p.get("unrealized_pnl")) for p in positions},
             "symbol",
         )
+
+        stats = protection_counts(positions, active)
+        m.gauge(
+            "trade_positions_protected",
+            "Открытые позиции, полностью покрытые стоп-лоссом",
+            stats["protected"],
+        )
+        m.gauge(
+            "trade_positions_unprotected",
+            "Открытые позиции без стопа или с частичным покрытием",
+            stats["unprotected"],
+        )
+        m.gauge(
+            "trade_positions_partial",
+            "Открытые позиции, покрытые стопом частично",
+            stats["partial"],
+        )
+
     except Exception as exc:  # noqa: BLE001 — экспортёр не должен падать
         m.gauge("trade_api_up", "Finam REST API доступен (1) или нет (0)", 0)
         print(f"finam: {exc}", file=sys.stderr)
@@ -182,6 +259,150 @@ def collect_journal(m: Metrics) -> None:
     m.gauge("trade_journal_last_day_net_rub", "Итог последнего дня в журнале, ₽", sum(num(r.get("net_rub")) for r in day_rows))
 
 
+def collect_service_health(m: Metrics) -> None:
+    """Живость торговых сервисов по их следам: heartbeat стопов и отчёт анализа.
+
+    Отдельные метрики, а не trade_job_age_seconds: плитка должна показывать
+    «работает / не работает» с порогом, а не сырой возраст файла.
+    """
+    now = time.time()
+    checks = {
+        # control_positions.py: стопы, тейки и трейлинг
+        "stops": (CONTROL_HEARTBEAT, STOPS_MAX_AGE),
+        # generate_analysis_report.py: анализ рынка + автоторговля
+        "analysis": (ANALYSIS_DIR / "analysis_latest.md", ANALYSIS_MAX_AGE),
+    }
+    for name, (path, max_age) in checks.items():
+        try:
+            age = now - path.stat().st_mtime
+        except OSError:
+            m.gauge(
+                "trade_service_up",
+                "Сервис торгового контура работает (1) или нет (0)",
+                0,
+                f'component="{name}"',
+            )
+            continue
+        m.gauge(
+            "trade_service_up",
+            "Сервис торгового контура работает (1) или нет (0)",
+            1 if age <= max_age else 0,
+            f'component="{name}"',
+        )
+        m.gauge(
+            "trade_service_age_seconds",
+            "Сколько секунд назад сервис подавал признаки жизни",
+            age,
+            f'component="{name}"',
+        )
+
+
+def probe_finam_mcp(timeout: float = 8.0) -> tuple[int, float]:
+    """Жив ли облачный MCP Финама: HTTPS-ответ шлюза.
+
+    401/403 — нормальный признак жизни (сервер требует OAuth-токен),
+    поэтому «нет» ставим только при сетевой ошибке или 5xx.
+    """
+    started = time.monotonic()
+    ok = 0
+    try:
+        request = urllib.request.Request(
+            FINAM_MCP_URL,
+            headers={"User-Agent": "realTrade-monitor", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            ok = 1 if response.status < 500 else 0
+    except urllib.error.HTTPError as exc:
+        ok = 1 if exc.code < 500 else 0
+    except Exception:  # noqa: BLE001 — сеть, DNS, TLS: сервер недоступен
+        ok = 0
+    return ok, time.monotonic() - started
+
+
+def probe_tinvest_mcp(timeout: float = 12.0) -> tuple[int, float]:
+    """Жив ли локальный MCP Т-Банка: запуск и handshake initialize по stdio.
+
+    Сервер запускается дочерним процессом ровно как его запускает OpenCode:
+    те же конфиг, .env и каталог состояния. После ответа процесс гасим.
+    """
+    started = time.monotonic()
+    if not TINVEST_MCP_BIN.exists():
+        return 0, 0.0
+    env = {**os.environ, **TINVEST_MCP_ENV}
+    try:
+        process = subprocess.Popen(
+            [str(TINVEST_MCP_BIN)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+        )
+    except OSError:
+        return 0, time.monotonic() - started
+
+    ok = 0
+    try:
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "trade_metrics", "version": "1"},
+            },
+        }
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([process.stdout], [], [], left)
+            if not ready:
+                break
+            line = process.stdout.readline()
+            if not line:
+                break
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue  # баннер/лог в stdout — не ответ JSON-RPC
+            if data.get("id") == 1 and ("result" in data or "error" in data):
+                ok = 1 if "result" in data else 0
+                break
+    except (BrokenPipeError, OSError, ValueError):
+        ok = 0
+    finally:
+        process.terminate()
+        try:
+            process.wait(3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(3)
+    return ok, time.monotonic() - started
+
+
+def collect_mcp(m: Metrics) -> None:
+    """trade_mcp_up{target="finam"|"tbank"} — доступность MCP-серверов."""
+    for target, probe in (("finam", probe_finam_mcp), ("tbank", probe_tinvest_mcp)):
+        ok, latency = probe()
+        m.gauge(
+            "trade_mcp_up",
+            "MCP-сервер отвечает (1) или нет (0)",
+            ok,
+            f'target="{target}"',
+        )
+        m.gauge(
+            "trade_mcp_latency_seconds",
+            "Время проверки MCP-сервера, сек",
+            latency,
+            f'target="{target}"',
+        )
+
+
 def collect_services(m: Metrics) -> None:
     for unit in SERVICES:
         active = subprocess.run(
@@ -220,6 +441,8 @@ def main() -> int:
     collect_jobs(m)
     collect_journal(m)
     collect_services(m)
+    collect_service_health(m)
+    collect_mcp(m)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     tmp = OUT_FILE.with_suffix(".tmp")

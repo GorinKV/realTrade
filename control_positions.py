@@ -16,12 +16,19 @@
   - при прибыли > aggressive_from (3%) стоп ставится на aggressive_trail_frac (0.5%)
     от текущей цены — агрессивный трейлинг.
 """
+import json
 import math
+import time
+from pathlib import Path
 
 import futures_rules
 import screener
 from finam_client import FinamClient, norm_symbol, num
 from pretrade import load_config
+
+# Отметка «сервис жив» для Пантеона: по её mtime считается
+# trade_service_up{service="stops"} (см. trade_metrics.py).
+HEARTBEAT_FILE = Path(__file__).with_name("control_positions.heartbeat")
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
@@ -618,6 +625,27 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
                     print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc2}")
 
 
+def write_heartbeat(account: str, positions: list, active_orders: list) -> None:
+    """Сохранить отметку успешного прогона: доказательство жизни для Пантеона.
+
+    Пишем в конце main(), когда стопы/тейки уже расставлены и осиротевшие
+    SLTP сняты: если скрипт упал посередине, файл останется старым и плитка
+    «Стопы и трейлинг» погаснет.
+    """
+    payload = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "epoch": time.time(),
+        "account": account,
+        "positions": sum(
+            1 for p in positions or [] if abs(int(num(p.get("quantity")) or 0)) > 0
+        ),
+        "active_orders": len(active_orders or []),
+    }
+    HEARTBEAT_FILE.write_text(
+        json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
 def main() -> None:
     c = FinamClient()
     skip = manage_futures(c)
@@ -673,6 +701,8 @@ def main() -> None:
                 print(f"{sym}: позиции нет — осиротевший SLTP {oid} снят (защита от шорта)")
             except Exception as exc:  # noqa: BLE001
                 print(f"{sym}: позиции нет, снять SLTP {oid} не удалось: {exc}")
+
+    write_heartbeat(c.account_id, positions, c.active_orders())
 
 
 if __name__ == "__main__":

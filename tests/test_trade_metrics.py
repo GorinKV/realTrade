@@ -27,3 +27,62 @@ def test_vectors_keep_labels():
     text = m.text()
     assert 'task="evening_report"' in text
     assert 'task="journal"' in text
+
+
+def test_protection_counts_full_partial_and_none():
+    positions = [
+        {"symbol": "SBER@MISX", "quantity": "10"},   # стоп на всю позицию
+        {"symbol": "GAZP@MISX", "quantity": "5"},    # стоп только на 2 из 5
+        {"symbol": "LKOH@MISX", "quantity": "-2"},   # шорт, стоп на всю позицию
+        {"symbol": "MTSS@MISX", "quantity": "0"},    # закрытая позиция — не считаем
+    ]
+    orders = [
+        {"sltp_order": {"symbol": "SBER@MISX", "quantity_sl": "10"}},
+        # у SLTP площадка может быть не указана: SBER и SBER@MISX — одна бумага
+        {"sltp_order": {"symbol": "GAZP", "quantity_sl": "2"}},
+        {"sltp_order": {"symbol": "LKOH@MISX", "quantity_sl": "2", "quantity_tp": "2"}},
+        # только тейк-профит: защитой не считается
+        {"sltp_order": {"symbol": "MTSS@MISX", "quantity_sl": "0", "tp_price": "300"}},
+    ]
+    assert trade_metrics.protection_counts(positions, orders) == {
+        "protected": 2,
+        "partial": 1,
+        "unprotected": 1,
+    }
+
+
+def test_protection_counts_without_orders_marks_all_unprotected():
+    positions = [{"symbol": "SBER@MISX", "quantity": "3"}]
+    assert trade_metrics.protection_counts(positions, []) == {
+        "protected": 0,
+        "partial": 0,
+        "unprotected": 1,
+    }
+
+
+def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
+    import os
+    import time
+
+    heartbeat = tmp_path / "control_positions.heartbeat"
+    heartbeat.write_text("{}", encoding="utf-8")
+    report = tmp_path / "analysis_latest.md"
+    report.write_text("отчёт", encoding="utf-8")
+    old = time.time() - 3 * 3600
+    os.utime(report, (old, old))
+
+    monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT", heartbeat)
+    monkeypatch.setattr(trade_metrics, "STOPS_MAX_AGE", 25 * 60)
+    monkeypatch.setattr(trade_metrics, "ANALYSIS_DIR", tmp_path)
+
+    m = trade_metrics.Metrics()
+    trade_metrics.collect_service_health(m)
+    text = m.text()
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops"} 1' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="analysis"} 0' in text
+
+    # пропал heartbeat — сервис стопов считается мёртвым, а не «неизвестным»
+    heartbeat.unlink()
+    m = trade_metrics.Metrics()
+    trade_metrics.collect_service_health(m)
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops"} 0' in m.text()
