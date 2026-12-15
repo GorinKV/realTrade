@@ -35,3 +35,12 @@ def test_tick_size_from_asset():
     assert futures_rules.tick_size({"min_step": "1", "decimals": 2}) == 0.01    # BR
     assert futures_rules.tick_size({"min_step": "2", "decimals": 1}) == 0.2     # CNRU
     assert futures_rules.tick_size({}) == 0.01
+
+
+def test_stop_offset_converts_ticks_to_price():
+    assert futures_rules.stop_offset(400, 1.0) == 400.0    # Si: шаг 1 ₽
+    assert futures_rules.stop_offset(30, 0.01) == 0.30     # BR: шаг 0.01
+    # BR-шорт 84.46: SL 84.76 (+30 тиков), TP 84.01 (−45 тиков)
+    sl, tp = futures_rules.levels(84.46, futures_rules.stop_offset(30, 0.01), short=True)
+    assert round(sl, 2) == 84.76
+    assert round(tp, 2) == 84.01

@@ -26,7 +26,9 @@ class FakeClient:
         return {}
 
     def asset(self, symbol):
-        return {"min_step": "1", "decimals": 2}  # 1 * 10^-2 = шаг 0.01
+        if symbol.upper().startswith("SI"):
+            return {"min_step": "1", "decimals": 0}   # Si: шаг 1 ₽
+        return {"min_step": "1", "decimals": 2}       # акции/BR: шаг 0.01
 
     def positions(self):
         return self.positions_list
@@ -474,6 +476,22 @@ def test_futures_managed_by_trailing_script_are_skipped(monkeypatch):
     client = FakeClient(positions=[_pos("BRZ6@RTSX", 1, 86.0, 86.1, 0.0)])
     assert control_positions.manage_futures(client) == set()
     assert client.placed == []
+
+
+def test_futures_br_points_are_ticks_not_rubles(monkeypatch):
+    """BR: 30 пп = 0.30 цены (шаг 0.01), а не 30 ₽.
+
+    Шорт 84.46: SL 84.76 (+0.30), TP 84.01 (−0.45). Старый расчёт без шага
+    давал SL 114.46 и TP 39.46 — в 100 раз шире.
+    """
+    monkeypatch.setattr(control_positions, "load_config",
+                        lambda: {"futures_stops": {"BR": 30}})
+    client = FakeClient(positions=[_pos("BRF7@RTSX", -1, 84.46, 84.46, 0.0)])
+    assert control_positions.manage_futures(client) == {"BRF7@RTSX"}
+    p = client.placed[0]
+    assert p["side"] == "SIDE_BUY"
+    assert p["sl"] == 84.76
+    assert p["tp"] == 84.01
 
 
 def test_rearm_skips_futures(monkeypatch):

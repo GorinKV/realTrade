@@ -35,10 +35,21 @@ def stop_points(cfg: dict | None, symbol: str) -> float | None:
     return None
 
 
+def stop_offset(points: float, tick: float) -> float:
+    """Перевод стопа из пунктов контракта в единицы цены.
+
+    `futures_stops` задаёт число пунктов цены: Si — 400 при шаге 1 ₽,
+    BR — 30 при шаге 0.01. Без умножения на шаг BR-стоп выходил 30 ₽
+    (35% цены) вместо 0.30, а TP — 39.46 вместо 84.01.
+    """
+    return points * (tick if tick and tick > 0 else 0.01)
+
+
 def levels(entry: float, points: float, short: bool = False,
            breakeven: bool = False) -> tuple[float, float]:
-    """Пара (SL, TP) в пунктах цены от входа.
+    """Пара (SL, TP) в единицах цены от входа.
 
+    points — уже расстояние в цене (см. stop_offset), не тики.
     breakeven=True — прибыль уже в размере стопа: SL = вход, TP = 2R.
     """
     if breakeven:

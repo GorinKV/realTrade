@@ -311,10 +311,11 @@ def manage_futures(c: FinamClient) -> set[str]:
         last = _fresh_last(c, sym, num(p.get("current_price")))
         if not entry or not last:
             continue
-        profit = (entry - last) if short else (last - entry)
-        be = profit >= points * FUTURES_BE_R - 1e-9
-        sl_target, tp_target = futures_rules.levels(entry, points, short, breakeven=be)
         tick = _tick_size(c, sym)
+        offset = futures_rules.stop_offset(points, tick)
+        profit = (entry - last) if short else (last - entry)
+        be = profit >= offset * FUTURES_BE_R - 1e-9
+        sl_target, tp_target = futures_rules.levels(entry, offset, short, breakeven=be)
         sl_target = futures_rules.align(sl_target, tick)
         tp_target = futures_rules.align(tp_target, tick)
         orders = [o for o in orders_map.get(sym, []) if _order_side(o) == want]

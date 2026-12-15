@@ -317,7 +317,7 @@ def protection_levels(client: FinamClient, symbol: str, entry: float, plan: dict
             "sltp": {"error": f"для фьючерса {symbol} нет правила стопов в trade_config"},
         }
     tick = futures_rules.tick_size(client.asset(symbol))
-    sl, tp = futures_rules.levels(entry, pts)
+    sl, tp = futures_rules.levels(entry, futures_rules.stop_offset(pts, tick))
     sl, tp = futures_rules.align(sl, tick), futures_rules.align(tp, tick)
     plan = {**plan, "stop": sl, "target": tp, "futures_points": pts}
     extra["futures_stop_points"] = pts
