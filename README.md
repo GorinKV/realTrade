@@ -80,8 +80,13 @@ Finam REST ──►  pretrade (лимиты) ──► заявка / SL-TP    
   отчёт или журнал не обновились за 26 часов, просадка equity >10% за 7 дней);
 - дашборд Grafana — «Торговля — realTrade» (`/d/trading-overview`).
 
-Уведомления Alertmanager пока выводятся только в его UI (`:9093`): Telegram-приёмник
-в `alertmanager.yml` закомментирован.
+Доставка тревог: алерты с `service="trading"` уходят в Telegram тому же боту,
+что и отчёты (`/opt/app/telegram.local.json`, `send_resolved: true`); остальные
+тревоги Пантеона видны только в UI Alertmanager (`:9093`). Токен лежит в
+`/srv/pantheon/alertmanager.yml`, файл — `chmod 640 kvg:nogroup` (контейнер
+работает под `nobody` и должен читать конфиг).
+
+Подробное описание схемы, метрик, алертов и проверки — [MONITORING.md](MONITORING.md).
 
 ## Быстрые команды
 
