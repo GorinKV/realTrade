@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Контроль открытых сделок: текущие цены, PnL и наличие защитных заявок.
 
-Каждый час (автоматизация). Смотрит /accounts/{id}/orders и позиции,
-печатает карточку по каждой позиции. Если позиция без SL/TP — пишет
-«РИСК: без защиты».
+Два режима запуска (cron):
+  * `--futures-only` — каждую минуту: стопы/тейки/трейлинг фьючерсов;
+  * `--stocks-only` — каждые 30 минут: стопы/тейки/трейлинг акций.
+Без флагов выполняется всё сразу (ручной запуск).
+
+Смотрит /accounts/{id}/orders и позиции, печатает карточку по каждой позиции.
+Если позиция без SL/TP — пишет «РИСК: без защиты».
 
 Правила (от пользователя):
   - стопы ставятся на акциях: лонги и шорты равноправны (лонг закрывается
     SELL-стопом ниже входа, шорт — BUY-стопом выше входа);
-  - проверка каждые 10 минут: вся ли позиция покрыта SL (доливаем недостающее);
+  - проверка акций каждые 30 минут: вся ли позиция покрыта SL (доливаем недостающее);
   - тейк-профит — вход ± 2.5 дневных ATR (ATR% из истории MOEX ISS);
     TP доливается, если его нет, и переставляется, если уровень устарел;
   - при прибыли > 1% SL переносится в безубыток (вход);
@@ -16,6 +20,7 @@
   - при прибыли > aggressive_from (3%) стоп ставится на aggressive_trail_frac (0.5%)
     от текущей цены — агрессивный трейлинг.
 """
+import argparse
 import json
 import math
 import time
@@ -651,16 +656,19 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
                     print(f"{sym}: ВОССТАНОВИТЬ ЗАЩИТУ НЕ УДАЛОСЬ: {exc2}")
 
 
-def write_heartbeat(account: str, positions: list, active_orders: list) -> None:
+def write_heartbeat(account: str, positions: list, active_orders: list,
+                    mode: str = "all") -> None:
     """Сохранить отметку успешного прогона: доказательство жизни для Пантеона.
 
     Пишем в конце main(), когда стопы/тейки уже расставлены и осиротевшие
     SLTP сняты: если скрипт упал посередине, файл останется старым и плитка
-    «Стопы и трейлинг» погаснет.
+    «Стопы и трейлинг» погаснет. Поле mode показывает, какой режим отметился:
+    futures (раз в минуту), stocks (раз в 30 минут) или all (ручной запуск).
     """
     payload = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "epoch": time.time(),
+        "mode": mode,
         "account": account,
         "positions": sum(
             1 for p in positions or [] if abs(int(num(p.get("quantity")) or 0)) > 0
@@ -672,29 +680,33 @@ def write_heartbeat(account: str, positions: list, active_orders: list) -> None:
     )
 
 
-def main() -> None:
-    c = FinamClient()
-    skip = manage_futures(c)
-    skip |= rearm_limit_stops(c, skip)
-    skip |= trail_longs(c, skip)
-    skip |= place_stops_for_unprotected(c, skip)
-    place_take_profits(c, skip)
-    # API отдаёт SLTP с небольшой задержкой: даём заявкам появиться, чтобы
-    # итоговая карточка не показала ложное «без стопа».
-    import time
-    for attempt in range(4):
+def _snapshot(c: FinamClient, attempts: int = 4) -> tuple[dict, list]:
+    """Активные SLTP и позиции.
+
+    attempts > 1 — ждём, пока API покажет только что поставленные заявки,
+    чтобы карточка не написала ложное «без стопа». В минутном режиме хватает
+    одной попытки: лишние запросы каждую минуту не нужны.
+    """
+    sl_map: dict = {}
+    positions: list = []
+    for attempt in range(max(1, attempts)):
         sl_map = _sl_orders_by_symbol(c.active_orders())
-        positions = c.positions()
+        positions = c.positions() or []
         uncovered = [
             norm_symbol(p.get("symbol") or "")
-            for p in positions or []
+            for p in positions
             if abs(int(num(p.get("quantity")) or 0)) > 0
             and not any(o["sl"] > 0 for o in sl_map.get(norm_symbol(p.get("symbol") or ""), []))
         ]
-        if not uncovered or attempt == 3:
+        if not uncovered or attempt == attempts - 1:
             break
         time.sleep(0.5)
-    print(f"## Контроль позиций {c.account_id}")
+    return sl_map, positions
+
+
+def print_card(account: str, positions: list, sl_map: dict) -> None:
+    """Карточка позиций: цена, PnL, покрытие SL/TP."""
+    print(f"## Контроль позиций {account}")
     for p in positions or []:
         sym = norm_symbol(p.get("symbol") or "")
         qty = int(num(p.get("quantity")) or 0)
@@ -716,6 +728,13 @@ def main() -> None:
             protected = "⚠️ " + protected
         print(f"{sym}: {qty:+d} шт, last {num(p.get('current_price')):.4f}, "
               f"PnL {num(p.get('unrealized_pnl'), 0):+.2f} ₽, {protected}")
+
+
+def cancel_orphans(c: FinamClient, positions: list, sl_map: dict) -> None:
+    """Снять SLTP по бумагам, где позиции уже нет.
+
+    Иначе осиротевший SELL-стоп при следующей покупке откроет шорт.
+    """
     for sym, orders in sl_map.items():
         if any(norm_symbol(p.get("symbol") or "") == sym and num(p.get("quantity"))
                for p in positions or []):
@@ -728,8 +747,49 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"{sym}: позиции нет, снять SLTP {oid} не удалось: {exc}")
 
-    write_heartbeat(c.account_id, positions, c.active_orders())
+
+def main(mode: str = "all") -> None:
+    """mode: all (ручной запуск), futures (cron 1 мин), stocks (cron 30 мин)."""
+    c = FinamClient()
+    skip: set[str] = set()
+    if mode in ("all", "futures"):
+        skip |= manage_futures(c)
+    if mode in ("all", "stocks"):
+        skip |= rearm_limit_stops(c, skip)
+        skip |= trail_longs(c, skip)
+        skip |= place_stops_for_unprotected(c, skip)
+        place_take_profits(c, skip)
+
+    # Минутный режим не тратит запросы на повторы и печатает карточку только
+    # когда что-то менял: иначе каждый прогон — лишние вызовы API и шум в логе.
+    sl_map, positions = _snapshot(c, attempts=1 if mode == "futures" else 4)
+    if mode != "futures" or skip:
+        print_card(c.account_id, positions, sl_map)
+    cancel_orphans(c, positions, sl_map)
+    write_heartbeat(c.account_id, positions, c.active_orders(), mode)
+
+
+def parse_mode(argv: list[str] | None = None) -> str:
+    """Режим из аргументов командной строки: futures / stocks / all."""
+    parser = argparse.ArgumentParser(
+        description="Контроль стопов, тейков и трейлинга (realTrade)."
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--futures-only", action="store_true",
+        help="только фьючерсы — cron каждую минуту",
+    )
+    group.add_argument(
+        "--stocks-only", action="store_true",
+        help="только акции — cron каждые 30 минут",
+    )
+    args = parser.parse_args(argv)
+    if args.futures_only:
+        return "futures"
+    if args.stocks_only:
+        return "stocks"
+    return "all"
 
 
 if __name__ == "__main__":
-    main()
+    main(parse_mode())

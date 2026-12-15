@@ -33,8 +33,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `/srv/pantheon/rules/trading.rules.yml` | 7 алертов торгового контура |
 | `/srv/pantheon/grafana/dashboards/trading.json` | дашборд «Торговля — realTrade», uid `trading-overview` |
 | `/srv/pantheon/alertmanager.yml` | маршрут `service="trading"` → Telegram, остальное → UI |
-| `control_positions.heartbeat` | отметка успешного прогона `control_positions.py` (JSON: время, счёт, позиции, заявки) |
-| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `*/10 … control_positions.py`; `20 * * * * … generate_analysis_report.py` |
+| `control_positions.heartbeat` | отметка успешного прогона `control_positions.py` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки) |
+| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/30 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
 
 ## Метрики
 
@@ -82,7 +82,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 
 | Метрика | Смысл |
 |---|---|
-| `trade_service_up{component="stops"}` | 1, если `control_positions.heartbeat` моложе 25 минут |
+| `trade_service_up{component="stops"}` | 1, если `control_positions.heartbeat` моложе 10 минут |
 | `trade_service_up{component="analysis"}` | 1, если `analysis_latest.md` моложе 2 часов |
 | `trade_service_age_seconds{component}` | возраст доказательства жизни, сек |
 | `trade_mcp_up{target="finam"}` | HTTPS-шлюз `https://ai.finam.ru/mcp` отвечает |
@@ -91,9 +91,14 @@ textfile-коллектором. Это дешевле и надёжнее от�
 
 Как устроены пробы:
 
-- **Стопы.** `control_positions.py` (cron каждые 10 минут) в конце успешного
-  прогона пишет `control_positions.heartbeat`. Порог 25 минут = два пропуска
-  подряд; падение посередине прогона оставляет старый файл, и плитка гаснет.
+- **Стопы.** `control_positions.py` работает в двух cron-режимах:
+  `--futures-only` каждую минуту (фьючерсы, шаги трейлинга Si 100 пп / BR 10 пп)
+  и `--stocks-only` каждые 30 минут (акции), оба под общим `flock`. В конце
+  успешного прогона любой режим пишет `control_positions.heartbeat` (в JSON
+  есть поле `mode`). Минутный фьючерсный прогон держит heartbeat свежим,
+  поэтому порог 10 минут: если минутный cron умер, плитка гаснет через 10
+  минут; пропуск акционного прогона в 30 минут heartbeat не роняет (его
+  обновляет фьючерсный), а падение посередине прогона оставляет старый файл.
 - **Анализ и сделки.** `generate_analysis_report.py` (cron в :20 каждый час)
   перезаписывает `analysis_latest.md`; порог 2 часа = один пропуск прощаем,
   два подряд — нет.
@@ -149,7 +154,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeEquityDrawdown7d` | `equity / max_over_time(equity[7d]) < 0.9` 15 мин | warning | просадка портфеля больше 10% за неделю |
 | `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
 | `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |
-| `TradeStopsServiceStale` | `trade_service_up{component="stops"} == 0` 10 мин | critical | стопы/трейлинг не переставляются — позиции могут остаться без защиты |
+| `TradeStopsServiceStale` | `trade_service_up{component="stops"} == 0` 10 мин | critical | стопы/трейлинг не переставляются (heartbeat старше 10 мин) — позиции могут остаться без защиты |
 | `TradeAnalysisServiceStale` | `trade_service_up{component="analysis"} == 0` 30 мин | warning | анализ и автоторговля стоят: новые сделки не открываются |
 
 Порог 26 часов выбран намеренно: отчёт строится дважды в сутки, поэтому

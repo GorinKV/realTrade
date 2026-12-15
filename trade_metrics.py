@@ -42,10 +42,11 @@ SERVICES = ("atr-report", "universal-bot")
 ATR_URL = "https://127.0.0.1:9443/docs"
 
 # --- торговые сервисы: heartbeat-файлы и допустимое отставание ---
-# control_positions.py ставит/трейлит стопы по cron каждые 10 минут
-# (два пропуска подряд = 20+ минут, поэтому порог 25 минут).
+# control_positions.py в режиме --futures-only ходит каждую минуту (акции —
+# режим --stocks-only раз в 30 минут, но heartbeat пишет любой режим), поэтому
+# 10 минут без обновления — это уже десять пропущенных минутных прогонов.
 CONTROL_HEARTBEAT = BASE / "control_positions.heartbeat"
-STOPS_MAX_AGE = 25 * 60
+STOPS_MAX_AGE = 10 * 60
 # generate_analysis_report.py (анализ + автоторговля) ходит раз в час,
 # один пропуск не должен тушить плитку, поэтому 2 часа.
 ANALYSIS_MAX_AGE = 2 * 3600

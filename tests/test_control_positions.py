@@ -8,6 +8,8 @@ import control_positions
 
 
 class FakeClient:
+    account_id = "TEST"
+
     def __init__(self, positions, orders=None, index_last=90.0, index_open=90.0):
         self.positions_list = positions
         self.orders = orders or []
@@ -598,3 +600,47 @@ def test_futures_comment_prints_ticks_not_price(monkeypatch):
     assert p["sl"] == 84.46
     assert p["tp"] == 83.86
     assert "прибыль 30 пп ≥ 30" in p["comment"]
+
+
+# -- режимы запуска: фьючерсы раз в минуту, акции раз в 30 минут -------------
+
+def test_parse_mode_flags():
+    assert control_positions.parse_mode([]) == "all"
+    assert control_positions.parse_mode(["--futures-only"]) == "futures"
+    assert control_positions.parse_mode(["--stocks-only"]) == "stocks"
+
+
+def _mode_stub(monkeypatch, calls):
+    monkeypatch.setattr(control_positions, "FinamClient",
+                        lambda: FakeClient(positions=[]))
+    monkeypatch.setattr(control_positions, "manage_futures",
+                        lambda c: calls.append("futures") or set())
+    for name in ("rearm_limit_stops", "trail_longs", "place_stops_for_unprotected"):
+        monkeypatch.setattr(
+            control_positions, name,
+            lambda c, skip=None, _n=name: calls.append(_n) or set(),
+        )
+    monkeypatch.setattr(control_positions, "place_take_profits",
+                        lambda c, skip=None: calls.append("take_profits"))
+    monkeypatch.setattr(control_positions, "write_heartbeat",
+                        lambda *a, **k: calls.append("heartbeat"))
+
+
+def test_main_futures_mode_skips_stock_work(monkeypatch):
+    calls: list[str] = []
+    _mode_stub(monkeypatch, calls)
+    control_positions.main("futures")
+    assert calls == ["futures", "heartbeat"]
+
+
+def test_main_stocks_mode_skips_futures(monkeypatch):
+    calls: list[str] = []
+    _mode_stub(monkeypatch, calls)
+    control_positions.main("stocks")
+    assert calls == [
+        "rearm_limit_stops",
+        "trail_longs",
+        "place_stops_for_unprotected",
+        "take_profits",
+        "heartbeat",
+    ]
