@@ -55,13 +55,64 @@ def test_closed_only_for_given_day():
     assert not er._aggregate_closed(closed, datetime(2026, 12, 4, 20, 0, tzinfo=MSK))
 
 
-def test_sell_without_buy_is_unknown_days():
+def test_sell_without_buy_opens_short():
     trades = [_trade(5, "SELL", 3, 100.0)]
-    _, closed = er.match_fifo(trades)
-    assert closed[0]["days"] is None and closed[0]["pnl"] is None
+    lots, closed = er.match_fifo(trades)
+    assert closed == []
+    assert len(lots["T@MISX"]) == 1
+    lot = lots["T@MISX"][0]
+    assert lot.side == "SELL" and lot.qty == 3 and lot.price == 100.0
+
+
+def test_short_roundtrip_same_day():
+    trades = [_trade(5, "SELL", 13, 235.60), _trade(5, "BUY", 13, 234.45)]
+    lots, closed = er.match_fifo(trades)
+    assert lots["T@MISX"] == []
+    assert len(closed) == 1
+    c = closed[0]
+    assert c["direction"] == "SHORT"
+    assert c["qty"] == 13
+    assert round(c["pnl"], 2) == 14.95
+    assert c["days"] == 0
     agg = er._aggregate_closed(closed, datetime(2026, 12, 5, 20, 0, tzinfo=MSK))
-    assert agg["T@MISX"]["has_pnl"] is False
-    assert agg["T@MISX"]["avg_days"] is None
+    assert round(agg["T@MISX"]["avg_entry"], 2) == 235.60
+    assert round(agg["T@MISX"]["avg_exit"], 2) == 234.45
+
+
+def test_short_cover_leaves_real_long_not_phantom():
+    """Шорт 120 → покупка 150 закрывает его и оставляет лонг 30, а не 150."""
+    trades = [_trade(1, "SELL", 120, 110.15), _trade(16, "BUY", 150, 120.90),
+              _trade(22, "SELL", 10, 136.80)]
+    lots, closed = er.match_fifo(trades)
+    assert closed[0]["direction"] == "SHORT" and closed[0]["qty"] == 120
+    assert round(closed[0]["pnl"], 2) == round((110.15 - 120.90) * 120, 2)
+    assert closed[1]["direction"] == "LONG" and closed[1]["qty"] == 10
+    assert round(closed[1]["pnl"], 2) == round((136.80 - 120.90) * 10, 2)
+    left = [(l.side, l.qty) for l in lots["T@MISX"] if l.qty > 1e-9]
+    assert left == [("BUY", 20.0)]
+
+
+def test_repo_pairs_are_dropped():
+    """Пара SELL/BUY одного объёма в одну секунду без id — плечо РЕПО."""
+    rows = [
+        {"trade_id": "1", "order_id": "o1", "symbol": "V@MISX", "side": "SIDE_SELL",
+         "size": {"value": "51"}, "price": {"value": "110.15"},
+         "timestamp": "2026-09-21T18:24:51Z"},
+        {"trade_id": "", "order_id": "", "symbol": "V@MISX", "side": "SIDE_SELL",
+         "size": {"value": "120"}, "price": {"value": "110.2818"},
+         "timestamp": "2026-09-22T12:15:00Z"},
+        {"trade_id": "", "order_id": "", "symbol": "V@MISX", "side": "SIDE_BUY",
+         "size": {"value": "120"}, "price": {"value": "110.3"},
+         "timestamp": "2026-09-22T12:15:00Z"},
+        {"trade_id": "", "order_id": "", "symbol": "S@MISX", "side": "SIDE_BUY",
+         "size": {"value": "1"}, "price": {"value": "277.6"},
+         "timestamp": "2026-09-25T07:26:42Z"},
+    ]
+    kept = er.drop_repo(rows)
+    assert [r["symbol"] for r in kept] == ["V@MISX", "S@MISX"]
+    assert kept[0]["trade_id"] == "1"      # одиночная реальная сделка
+    assert kept[1]["side"] == "SIDE_BUY"   # ручная покупка без id сохранена
+
 
 
 def test_days_formatter():

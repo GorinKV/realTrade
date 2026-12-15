@@ -2,8 +2,13 @@
 """Отчёт по счёту Finam (утро/вечер): открытые и закрытые позиции с числом дней.
 
 Считает «дней в позиции» по фактическим сделкам брокера (FIFO):
-  * для открытой позиции — от самой ранней ещё не закрытой покупки;
-  * для закрытой — средневзвешенное число дней между покупкой и продажей.
+  * для открытой позиции — от самой ранней ещё не закрытой сделки;
+  * для закрытой — средневзвешенное число дней между открытием и закрытием.
+
+FIFO двусторонний: BUY сначала закрывает шорты, остаток становится лонгом;
+SELL сначала закрывает лонги, остаток открывает шорт. Плечи РЕПО (парные
+SELL/BUY одного объёма в одну секунду без trade_id) отбрасываются: их BUY —
+не покупка в позицию, а возврат займа.
 
 Запуск: python evening_report.py [--no-telegram] [--days 120]
 Расписание: 06:50 (итоги предыдущего дня) и 19:00 (итоги текущего).
@@ -38,6 +43,7 @@ class Lot:
     price: float
     ts: datetime | None
     order_id: str | None = None
+    side: str = "BUY"  # BUY — лонг, SELL — шорт
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -73,11 +79,36 @@ def _fetch_range(client: FinamClient, start: datetime, end: datetime) -> list[di
     return rows
 
 
+def drop_repo(rows: list[dict]) -> list[dict]:
+    """Убирает плечи РЕПО из выдачи сделок.
+
+    Finam отдаёт финансирование короткой позиции двумя сделками в одну секунду
+    (15:15 МСК) без trade_id и order_id: SELL и BUY одного объёма с разницей
+    в цене — ставкой РЕПО. Если их не отбросить, BUY из пары оседает в FIFO
+    фантомным лонгом и через месяцы даёт фиктивную прибыль при продаже.
+    Одиночные сделки без id (ручные поручения) сохраняются.
+    """
+    kept: list[dict] = []
+    paired: dict[tuple, list[dict]] = {}
+    for r in rows:
+        if r.get("trade_id") or r.get("order_id"):
+            kept.append(r)
+            continue
+        paired.setdefault((r.get("symbol"), r.get("timestamp")), []).append(r)
+    for group in paired.values():
+        sell = sum(num(x.get("size"), 0.0) or 0.0 for x in group if x.get("side") == "SIDE_SELL")
+        buy = sum(num(x.get("size"), 0.0) or 0.0 for x in group if x.get("side") == "SIDE_BUY")
+        if sell > 0 and abs(sell - buy) < 1e-9:
+            continue  # РЕПО: продажа и обратный выкуп равного объёма
+        kept.extend(group)
+    return kept
+
+
 def fetch_trades(client: FinamClient, days: int = DEFAULT_DAYS) -> list[dict]:
     """Сделки счёта за период в хронологическом порядке (API отдаёт новые первыми)."""
     now = datetime.now(MSK)
     start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    raw = _fetch_range(client, start, now)
+    raw = drop_repo(_fetch_range(client, start, now))
 
     unique: list[dict] = []
     seen: set[str] = set()
@@ -136,54 +167,71 @@ def fetch_commission(client: FinamClient, day: date) -> float | None:
 
 
 def match_fifo(trades: list[dict]) -> tuple[dict[str, list[Lot]], list[dict]]:
-    """FIFO: остатки лотов по символам и список закрытых частей (по продажам)."""
+    """Двусторонний FIFO: остатки лотов по символам и закрытые части.
+
+    BUY закрывает шорты (SELL-лоты), остаток открывает лонг; SELL закрывает
+    лонги, остаток открывает шорт. Плечи РЕПО должны быть отброшены заранее
+    (drop_repo), иначе их BUY станет фантомным лонгом.
+    """
     lots: dict[str, list[Lot]] = {}
     closed: list[dict] = []
+
+    def close(sym: str, lot: Lot, qty: float, t: dict) -> None:
+        if lot.side == "BUY":  # лонг: вход — покупка, выход — продажа
+            direction, entry, exit_ = "LONG", lot.price, t["price"]
+            buy, sell = lot.price, t["price"]
+            buy_ts, sell_ts = lot.ts, t["ts"]
+            buy_oid, sell_oid = lot.order_id, t.get("order_id")
+            pnl = (t["price"] - lot.price) * qty
+        else:  # шорт: вход — продажа, выход — покупка
+            direction, entry, exit_ = "SHORT", lot.price, t["price"]
+            buy, sell = t["price"], lot.price
+            buy_ts, sell_ts = t["ts"], lot.ts
+            buy_oid, sell_oid = t.get("order_id"), lot.order_id
+            pnl = (lot.price - t["price"]) * qty
+        days = (t["ts"].date() - lot.ts.date()).days if lot.ts else None
+        closed.append({
+            "symbol": sym,
+            "qty": qty,
+            "direction": direction,
+            "entry": entry,
+            "exit": exit_,
+            "entry_ts": lot.ts,
+            "exit_ts": t["ts"],
+            "buy": buy,
+            "sell": sell,
+            "buy_ts": buy_ts,
+            "sell_ts": sell_ts,
+            "buy_order_id": buy_oid,
+            "sell_order_id": sell_oid,
+            "pnl": pnl,
+            "days": days,
+        })
+
     for t in trades:
         sym = t["symbol"]
-        if t["side"] == "BUY":
-            lots.setdefault(sym, []).append(
-                Lot(t["qty"], t["price"], t["ts"], t.get("order_id"))
-            )
+        side = t["side"]
+        if side not in ("BUY", "SELL"):
             continue
-        if t["side"] != "SELL":
-            continue
-        left = t["qty"]
+        opposite = "SELL" if side == "BUY" else "BUY"
         queue = lots.setdefault(sym, [])
-        while left > 1e-9 and queue:
-            lot = queue[0]
+        left = t["qty"]
+        while left > 1e-9:
+            idx = next(
+                (i for i, lot in enumerate(queue) if lot.side == opposite and lot.qty > 1e-9),
+                None,
+            )
+            if idx is None:
+                break
+            lot = queue[idx]
             take = min(left, lot.qty)
-            days = (t["ts"].date() - lot.ts.date()).days if lot.ts else None
-            closed.append({
-                "symbol": sym,
-                "qty": take,
-                "buy": lot.price,
-                "sell": t["price"],
-                "buy_ts": lot.ts,
-                "sell_ts": t["ts"],
-                "buy_order_id": lot.order_id,
-                "sell_order_id": t.get("order_id"),
-                "pnl": (t["price"] - lot.price) * take,
-                "days": days,
-            })
+            close(sym, lot, take, t)
             left -= take
             lot.qty -= take
             if lot.qty <= 1e-9:
-                queue.pop(0)
+                queue.pop(idx)
         if left > 1e-9:
-            # продажа без известной покупки (позиция открыта до окна истории)
-            closed.append({
-                "symbol": sym,
-                "qty": left,
-                "buy": None,
-                "sell": t["price"],
-                "buy_ts": None,
-                "sell_ts": t["ts"],
-                "buy_order_id": None,
-                "sell_order_id": t.get("order_id"),
-                "pnl": None,
-                "days": None,
-            })
+            queue.append(Lot(left, t["price"], t["ts"], t.get("order_id"), side))
     return lots, closed
 
 
@@ -191,17 +239,17 @@ def _aggregate_closed(closed: list[dict], day: datetime) -> dict[str, dict]:
     """Свод закрытых за день по тикерам: количество, средние цены, PnL, дни."""
     out: dict[str, dict] = {}
     for c in closed:
-        if c["sell_ts"] is None or c["sell_ts"].date() != day.date():
+        if c["exit_ts"] is None or c["exit_ts"].date() != day.date():
             continue
         d = out.setdefault(c["symbol"], {
-            "symbol": c["symbol"], "qty": 0.0, "buy_sum": 0.0, "sell_sum": 0.0,
+            "symbol": c["symbol"], "qty": 0.0, "entry_sum": 0.0, "exit_sum": 0.0,
             "pnl": 0.0, "has_pnl": False, "days_sum": 0.0, "days_qty": 0.0,
             "unknown_days": False,
         })
         d["qty"] += c["qty"]
-        if c["buy"] is not None:
-            d["buy_sum"] += c["buy"] * c["qty"]
-        d["sell_sum"] += c["sell"] * c["qty"]
+        if c["entry"] is not None:
+            d["entry_sum"] += c["entry"] * c["qty"]
+        d["exit_sum"] += c["exit"] * c["qty"]
         if c["pnl"] is not None:
             d["pnl"] += c["pnl"]
             d["has_pnl"] = True
@@ -211,8 +259,8 @@ def _aggregate_closed(closed: list[dict], day: datetime) -> dict[str, dict]:
             d["days_sum"] += c["days"] * c["qty"]
             d["days_qty"] += c["qty"]
     for d in out.values():
-        d["avg_buy"] = d["buy_sum"] / d["qty"] if d["qty"] and d["buy_sum"] else None
-        d["avg_sell"] = d["sell_sum"] / d["qty"] if d["qty"] else None
+        d["avg_entry"] = d["entry_sum"] / d["qty"] if d["qty"] and d["entry_sum"] else None
+        d["avg_exit"] = d["exit_sum"] / d["qty"] if d["qty"] else None
         d["avg_days"] = d["days_sum"] / d["days_qty"] if d["days_qty"] else None
     return out
 
@@ -254,9 +302,9 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
         closed, datetime.combine(closed_day, datetime.min.time(), tzinfo=MSK)
     )
     realized = sum(d["pnl"] for d in closed_today.values() if d["has_pnl"])
-    turnover = sum(d["buy_sum"] + d["sell_sum"] for d in closed_today.values())
+    turnover = sum(d["entry_sum"] + d["exit_sum"] for d in closed_today.values())
     stock_turnover = sum(
-        d["buy_sum"] + d["sell_sum"] for s, d in closed_today.items()
+        d["entry_sum"] + d["exit_sum"] for s, d in closed_today.items()
         if not s.endswith(FUTURES_SUFFIX)
     )
     commission_pct = float(load_config().get("commission_pct") or 0.075)
@@ -326,10 +374,10 @@ def render_markdown(r: dict) -> str:
         "|---|---:|---:|---:|---:|---:|",
     ]
     for c in r["closed"]:
-        buy = f"{c['avg_buy']:.2f}" if c["avg_buy"] is not None else "—"
+        buy = f"{c['avg_entry']:.2f}" if c["avg_entry"] is not None else "—"
         pnl = f"{c['pnl']:+.2f}" if c["has_pnl"] else "—"
         lines.append(
-            f"| {c['symbol']} | {c['qty']:.0f} | {buy} | {c['avg_sell'] or 0:.2f} "
+            f"| {c['symbol']} | {c['qty']:.0f} | {buy} | {c['avg_exit'] or 0:.2f} "
             f"| {pnl} | {_days(c['avg_days'])} |"
         )
     if not r["closed"]:
@@ -365,10 +413,10 @@ def render_telegram(r: dict) -> str:
 
     parts += ["", f"<b>{r['closed_label']} ({len(r['closed'])})</b>"]
     for c in r["closed"]:
-        buy = f"{c['avg_buy']:.2f}" if c["avg_buy"] is not None else "?"
+        buy = f"{c['avg_entry']:.2f}" if c["avg_entry"] is not None else "?"
         pnl = f"{c['pnl']:+.2f} ₽" if c["has_pnl"] else "—"
         parts.append(
-            f"• {c['symbol'].split('@')[0]} — {c['qty']:.0f} шт · {buy} → {c['avg_sell']:.2f} ₽ · "
+            f"• {c['symbol'].split('@')[0]} — {c['qty']:.0f} шт · {buy} → {c['avg_exit']:.2f} ₽ · "
             f"{pnl} · <b>{_days(c['avg_days'])} дн.</b>"
         )
     if not r["closed"]:
