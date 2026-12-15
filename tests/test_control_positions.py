@@ -565,3 +565,36 @@ def test_futures_without_trail_block_keeps_breakeven_only(monkeypatch):
     p = client.placed[0]
     assert p["sl"] == 82539.0    # безубыток, шагов трейлинга нет
     assert p["tp"] == 81739.0    # вход − 2R
+
+
+def test_futures_breakeven_is_sticky_after_pullback(monkeypatch):
+    """Стоп уже на входе, цена вернулась к нему: TP держится на 2R, не 1.5R.
+
+    Реальный случай 15.12: шорт BRF7 84.46, стоп ушёл в безубыток, цена
+    откатилась к входу — код пересчитал безубыток по текущей прибыли (0) и
+    вернул TP с 83.86 назад на 84.01. Сделка закрылась на 1.5R вместо 2R.
+    """
+    cfg = {"futures_stops": {"BR": 30}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    client = FakeClient(
+        # цена ниже входа, но прибыли меньше 1R: безубыток уже пройден раньше
+        positions=[_pos("BRF7@RTSX", -1, 84.46, 84.44, 20.0)],
+        orders=[_sl_order("BRF7@RTSX", 1, 84.46, side="SIDE_BUY", tp=84.01)],
+    )
+    assert control_positions.manage_futures(client) == {"BRF7@RTSX"}
+    p = client.placed[0]
+    assert p["sl"] == 84.46          # безубыток держится
+    assert p["tp"] == 83.86          # 2R, а не 1.5R
+    assert "SL уже в безубытке" in p["comment"]
+
+
+def test_futures_comment_prints_ticks_not_price(monkeypatch):
+    """В комментарии прибыль в пунктах контракта: 0.30 цены BR = 30 пп."""
+    cfg = {"futures_stops": {"BR": 30}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    client = FakeClient(positions=[_pos("BRF7@RTSX", -1, 84.46, 84.16, 30.0)])
+    control_positions.manage_futures(client)
+    p = client.placed[0]
+    assert p["sl"] == 84.46
+    assert p["tp"] == 83.86
+    assert "прибыль 30 пп ≥ 30" in p["comment"]

@@ -313,18 +313,11 @@ def manage_futures(c: FinamClient) -> set[str]:
             continue
         tick = _tick_size(c, sym)
         offset = futures_rules.stop_offset(points, tick)
-        profit = (entry - last) if short else (last - entry)
-        be_at = offset * FUTURES_BE_R
-        be = profit >= be_at - 1e-9
-        sl_target, tp_target = futures_rules.levels(entry, offset, short, breakeven=be)
         step_pts = futures_rules.trail_step(cfg, sym)
         step = futures_rules.stop_offset(step_pts, tick) if step_pts else 0.0
-        shift = futures_rules.trail_shift(profit, be_at, step) if step else 0.0
-        if shift > 0:
-            # шаг прибыли сверх 1R — стоп на шаг ближе, тейк остаётся на 2R
-            sl_target = entry - shift if short else entry + shift
-        sl_target = futures_rules.align(sl_target, tick)
-        tp_target = futures_rules.align(tp_target, tick)
+        profit = (entry - last) if short else (last - entry)
+        profit_ticks = profit / tick if tick else 0.0
+        be_at = offset * FUTURES_BE_R
         orders = [o for o in orders_map.get(sym, []) if _order_side(o) == want]
         covered_sl = sum(o["qty"] for o in orders if o["sl"] > 0)
         covered_tp = sum(o["tp_qty"] for o in orders if o["tp"] > 0)
@@ -332,6 +325,20 @@ def manage_futures(c: FinamClient) -> set[str]:
                   else max((o["sl"] for o in orders if o["sl"] > 0), default=0.0))
         cur_tp = (min((o["tp"] for o in orders if o["tp"] > 0), default=0.0) if short
                   else max((o["tp"] for o in orders if o["tp"] > 0), default=0.0))
+        be = profit >= be_at - 1e-9
+        if not be and covered_sl == volume and cur_sl:
+            # Безубыток не откатывается: цена вернулась к входу, но стоп уже
+            # стоит на нём (или лучше) — значит 1R был пройден ранее. Без этого
+            # TP отъезжал с 2R назад на 1.5R, и сделка закрывалась раньше правила
+            # (шорт BRF7 15.12: TP 83.86 -> 84.01, выход на 1.5R вместо 2R).
+            be = cur_sl <= entry + 1e-9 if short else cur_sl >= entry - 1e-9
+        sl_target, tp_target = futures_rules.levels(entry, offset, short, breakeven=be)
+        shift = futures_rules.trail_shift(profit, be_at, step) if step else 0.0
+        if shift > 0:
+            # шаг прибыли сверх 1R — стоп на шаг ближе, тейк остаётся на 2R
+            sl_target = entry - shift if short else entry + shift
+        sl_target = futures_rules.align(sl_target, tick)
+        tp_target = futures_rules.align(tp_target, tick)
         if covered_sl == volume and cur_sl:
             # трейлинг только ужесточает: откат цены не отодвигает стоп назад
             sl_target = min(cur_sl, sl_target) if short else max(cur_sl, sl_target)
@@ -344,10 +351,12 @@ def manage_futures(c: FinamClient) -> set[str]:
             c.cancel_order(o["order_id"])
         if shift > 0:
             comment = (f"фьючерс: трейлинг {shift / step:.0f}×{step_pts:g} пп "
-                       f"(прибыль {profit:.0f} пп) — SL {sl_target:g}, TP 2R")
-        elif be:
-            comment = (f"фьючерс: прибыль {profit:.0f} пп ≥ {points:g} — "
+                       f"(прибыль {profit_ticks:.0f} пп) — SL {sl_target:g}, TP 2R")
+        elif be and profit >= be_at - 1e-9:
+            comment = (f"фьючерс: прибыль {profit_ticks:.0f} пп ≥ {points:g} — "
                        f"SL в безубыток, TP 2R")
+        elif be:
+            comment = "фьючерс: SL уже в безубытке — TP 2R"
         else:
             comment = f"фьючерс: SL {points:g} пп, TP 1.5R"
         if _place_protection(c, sym, volume, last, sl_target, tp_target, comment, side=want):
