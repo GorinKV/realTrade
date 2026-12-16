@@ -68,6 +68,10 @@ def _atr(monkeypatch):
     """ATR 4% для тестового тикера: цель TP = вход + 2.5 ATR = +10%."""
     monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {"T": 4.0})
     monkeypatch.setattr(control_positions, "load_config", lambda: {})
+    # без реального журнала: иначе план по символу из trades_journal.jsonl
+    # перебьёт аварийный стоп 0.5%, который проверяют тесты
+    monkeypatch.setattr(control_positions, "JOURNAL",
+                        control_positions.Path(__file__).with_name("_no_journal.jsonl"))
     control_positions._TICK_CACHE.clear()
 
 
@@ -602,7 +606,7 @@ def test_futures_comment_prints_ticks_not_price(monkeypatch):
     assert "прибыль 30 пп ≥ 30" in p["comment"]
 
 
-# -- режимы запуска: фьючерсы раз в минуту, акции раз в 30 минут -------------
+# -- режимы запуска: фьючерсы раз в минуту, акции раз в 10 минут -------------
 
 def test_parse_mode_flags():
     assert control_positions.parse_mode([]) == "all"
@@ -644,3 +648,50 @@ def test_main_stocks_mode_skips_futures(monkeypatch):
         "take_profits",
         "heartbeat",
     ]
+
+
+# -- стоп из плана сделки (journal), а не аварийный 0.5% --------------------
+
+def test_plan_levels_from_journal_reads_last_autotrade_plan(tmp_path):
+    from pathlib import Path
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text(
+        "\n".join([
+            '{"action":"autotrade","symbol":"T@MISX","plan":{"stop":90.0,"target":110.0}}',
+            '{"action":"autotrade","symbol":"T@MISX","plan":{"stop":88.5,"target":109.0}}',
+            '{"action":"autotrade_skipped","symbol":"T@MISX","plan":{"stop":50.0,"target":60.0}}',
+        ]),
+        encoding="utf-8",
+    )
+    plan = control_positions.plan_levels_from_journal("T@MISX", journal)
+    assert plan["stop"] == 88.5 and plan["target"] == 109.0
+
+
+def test_plan_levels_from_journal_missing_file(tmp_path):
+    assert control_positions.plan_levels_from_journal("T@MISX", tmp_path / "nope.jsonl") is None
+
+
+def test_unprotected_uses_plan_stop_and_target(monkeypatch):
+    """Позиция без стопа получает стоп плана ATR (88.5), а не 0.5% (94.525)."""
+    monkeypatch.setattr(
+        control_positions, "plan_levels_from_journal",
+        lambda sym: {"stop": 88.5, "target": 109.0},
+    )
+    client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)])
+    control_positions.place_stops_for_unprotected(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["sl"] == 88.5
+    assert client.placed[0]["tp"] == 109.0
+    assert "план ATR" in client.placed[0]["comment"]
+
+
+def test_unprotected_falls_back_to_emergency_when_plan_stop_above_price(monkeypatch):
+    """Цена уже ниже стопа плана — аварийный 0.5% от min(вход, цена)."""
+    monkeypatch.setattr(
+        control_positions, "plan_levels_from_journal",
+        lambda sym: {"stop": 99.0, "target": 130.0},
+    )
+    client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)])
+    control_positions.place_stops_for_unprotected(client)
+    assert client.placed[0]["sl"] == 94.525
+    assert "аварийный" in client.placed[0]["comment"]

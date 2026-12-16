@@ -43,6 +43,14 @@ AUTOTRADE_DEFAULTS: dict = {
     # Фонды (БПИФ/ETF) волатильнее и хуже переносят просадку — покупаем
     # половину обычного размера (10% депозита -> 5%).
     "fund_size_multiplier": 0.5,
+    # Риск одной сделки до стопа плана (1.2 ATR). Второе ограничение размера:
+    # 10% депозита — это потолок стоимости, а не размер. При высоком ATR
+    # (LSRG 13.9%) риск 0.5% equity не покрывает и лот — такую бумагу не берём.
+    "risk_pct_of_equity": 0.5,
+    # Ждём исполнение лимитной заявки и сразу ставим защиту, а не отдаём это
+    # cron-у: между филом и cron позиция остаётся без стопа.
+    "fill_wait_timeout_s": 60.0,
+    "fill_wait_poll_s": 3.0,
 }
 
 
@@ -181,6 +189,61 @@ def size_pct_for(cand: dict, cfg: dict) -> float:
     if cand.get("is_fund"):
         pct *= float(cfg.get("fund_size_multiplier", 0.5))
     return pct
+
+
+def risk_lots(
+    equity: float,
+    price: float,
+    stop: float | None,
+    lotsize: int,
+    risk_pct: float,
+) -> int | None:
+    """Лоты из правила риска: убыток до стопа плана ≤ risk_pct % equity.
+
+    None — если стопа в плане нет (тогда работает только лимит 10% депозита).
+    0 — стоп настолько далеко (высокий ATR), что риск не покрывает и один лот:
+    такую бумагу брать нельзя, иначе стоп придётся ставить в разы теснее плана.
+    """
+    if not stop or price <= 0 or lotsize <= 0 or equity <= 0 or stop >= price:
+        return None
+    risk_per_lot = (price - stop) * lotsize
+    if risk_per_lot <= 0:
+        return None
+    return max(int(equity * risk_pct / 100.0 // risk_per_lot), 0)
+
+
+def wait_for_fill(
+    client: FinamClient,
+    order_id: str,
+    quantity: int,
+    timeout_s: float = 60.0,
+    poll_s: float = 3.0,
+) -> dict:
+    """Ждёт исполнения заявки, чтобы сразу поставить защиту.
+
+    Раньше защиту ставили только при мгновенном филе, а иначе её выставлял
+    cron через 10–30 минут — и всё это время позиция была без стопа.
+    """
+    deadline = time.monotonic() + max(float(timeout_s), 0.0)
+    status = ""
+    executed = 0.0
+    while True:
+        try:
+            order = client.order(str(order_id)) or {}
+        except Exception as exc:  # noqa: BLE001 - сеть/503 не должны ронять цикл
+            order = {}
+            status = f"error: {type(exc).__name__}"
+        else:
+            status = str(order.get("status") or status)
+            executed = num(order.get("executed_quantity"), 0.0) or 0.0
+        if executed >= quantity or status == "ORDER_STATUS_FILLED":
+            return {"filled": True, "order_status": status, "executed": executed}
+        if status in {"ORDER_STATUS_CANCELLED", "ORDER_STATUS_REJECTED", "ORDER_STATUS_DISABLED"}:
+            return {"filled": executed > 0, "order_status": status, "executed": executed}
+        if time.monotonic() >= deadline:
+            return {"filled": executed >= quantity, "order_status": status,
+                    "executed": executed, "timeout": True}
+        time.sleep(poll_s)
 
 
 def pick_best(candidates: list[dict], cfg: dict) -> dict | None:
@@ -336,7 +399,7 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
     cash = client.cash_rub()
     trades_cfg = load_config()
     size_pct = size_pct_for(cand, cfg)
-    lots = size_lots(
+    deposit_lots = size_lots(
         equity,
         price,
         lotsize,
@@ -344,12 +407,24 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         cash,
         float(trades_cfg.get("max_order_value_rub", 1e12)),
     )
+    risk_pct = float(cfg.get("risk_pct_of_equity", 0.5))
+    plan_lots = None
+    if not is_futures(symbol):
+        plan_lots = risk_lots(equity, price, plan.get("stop"), lotsize, risk_pct)
+    lots = deposit_lots if plan_lots is None else min(deposit_lots, plan_lots)
     if lots <= 0:
-        result = {
-            "status": "skipped",
-            "reason": f"{size_pct}% депозита ({equity * size_pct / 100:.0f} ₽) "
-                      f"не хватает на лот {symbol} по {price}",
-        }
+        if plan_lots == 0:
+            reason = (
+                f"риск {risk_pct}% equity ({equity * risk_pct / 100:.0f} ₽) не покрывает "
+                f"и один лот {symbol}: стоп плана {plan.get('stop')} при цене {price} "
+                f"(ATR {plan.get('atr_pct')}%)"
+            )
+        else:
+            reason = (
+                f"{size_pct}% депозита ({equity * size_pct / 100:.0f} ₽) "
+                f"не хватает на лот {symbol} по {price}"
+            )
+        result = {"status": "skipped", "reason": reason}
         _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_skipped", **result})
         return result
     quantity = lots * lotsize
@@ -384,6 +459,8 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         "symbol": symbol,
         "quantity": quantity,
         "lots": lots,
+        "deposit_lots": deposit_lots,
+        "plan_lots": plan_lots,
         "size_pct": size_pct,
         "limit_price": round(price, 4),
         "order_id": order.get("order_id"),
@@ -394,6 +471,20 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         "plan": plan,
         "flow": cand.get("flow"),
     }
+
+    if not filled and order.get("order_id"):
+        fill = wait_for_fill(
+            client,
+            str(order["order_id"]),
+            quantity,
+            timeout_s=float(cfg.get("fill_wait_timeout_s", 60.0)),
+            poll_s=float(cfg.get("fill_wait_poll_s", 3.0)),
+        )
+        filled = bool(fill.get("filled"))
+        result["fill_wait"] = fill
+        result["filled"] = filled
+        if fill.get("order_status"):
+            result["order_status"] = fill["order_status"]
 
     if filled and cfg.get("with_protection", True):
         sl, tp, plan, extra = protection_levels(client, symbol, price, plan, trades_cfg)

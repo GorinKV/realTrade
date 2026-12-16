@@ -231,3 +231,38 @@ def test_protection_levels_stock_keeps_plan():
         _AssetClient(), "SBER@MISX", 100.0, plan, {},
     )
     assert (sl, tp) == (95.0, 110.0) and new_plan is plan and extra == {}
+
+
+def test_risk_lots_caps_size_by_plan_stop():
+    # 31 000 equity, риск 0.5% = 155 ₽; вход 100, стоп 95 → 5 ₽/шт, лот 10 → 50 ₽/лот → 3 лота
+    assert autotrade.risk_lots(31_000, 100.0, 95.0, 10, 0.5) == 3
+    # высокий ATR (LSRG-кейс): стоп 163 ₽, риск на лот 1630 ₽ — 0 лотов
+    assert autotrade.risk_lots(31_000, 977.4, 818.0, 1, 0.5) == 0
+    # без стопа плана ограничение не действует
+    assert autotrade.risk_lots(31_000, 100.0, None, 10, 0.5) is None
+
+
+class _FillClient:
+    def __init__(self, statuses):
+        self._statuses = list(statuses)
+        self._i = 0
+
+    def order(self, order_id):
+        s = self._statuses[min(self._i, len(self._statuses) - 1)]
+        self._i += 1
+        return s
+
+
+def test_wait_for_fill_returns_when_filled():
+    c = _FillClient([
+        {"status": "ORDER_STATUS_NEW", "executed_quantity": {"value": "0"}},
+        {"status": "ORDER_STATUS_FILLED", "executed_quantity": {"value": "13"}},
+    ])
+    res = autotrade.wait_for_fill(c, "1", 13, timeout_s=1, poll_s=0)
+    assert res["filled"] is True and res["executed"] == 13
+
+
+def test_wait_for_fill_times_out_without_sleep():
+    c = _FillClient([{"status": "ORDER_STATUS_NEW", "executed_quantity": {"value": "0"}}])
+    res = autotrade.wait_for_fill(c, "1", 13, timeout_s=0, poll_s=0)
+    assert res["filled"] is False and res.get("timeout") is True

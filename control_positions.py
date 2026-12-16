@@ -3,7 +3,7 @@
 
 Два режима запуска (cron):
   * `--futures-only` — каждую минуту: стопы/тейки/трейлинг фьючерсов;
-  * `--stocks-only` — каждые 30 минут: стопы/тейки/трейлинг акций.
+  * `--stocks-only` — каждые 10 минут: стопы/тейки/трейлинг акций.
 Без флагов выполняется всё сразу (ручной запуск).
 
 Смотрит /accounts/{id}/orders и позиции, печатает карточку по каждой позиции.
@@ -12,7 +12,7 @@
 Правила (от пользователя):
   - стопы ставятся на акциях: лонги и шорты равноправны (лонг закрывается
     SELL-стопом ниже входа, шорт — BUY-стопом выше входа);
-  - проверка акций каждые 30 минут: вся ли позиция покрыта SL (доливаем недостающее);
+  - проверка акций каждые 10 минут: вся ли позиция покрыта SL (доливаем недостающее);
   - тейк-профит — вход ± 2.5 дневных ATR (ATR% из истории MOEX ISS);
     TP доливается, если его нет, и переставляется, если уровень устарел;
   - при прибыли > 1% SL переносится в безубыток (вход);
@@ -37,7 +37,8 @@ HEARTBEAT_FILE = Path(__file__).with_name("control_positions.heartbeat")
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
-STOP_LOSS_FRAC = 0.005  # дистанция стоп-лосса от цены для unprotected лонгов
+STOP_LOSS_FRAC = 0.005  # аварийный стоп 0.5% от цены, если плана сделки нет
+JOURNAL = Path(__file__).with_name("trades_journal.jsonl")
 TAKE_PROFIT_ATR = 2.5  # тейк-профит: вход + 2.5 дневных ATR
 TP_REPLACE_TOLERANCE = 0.02  # TP переставляем, если уровень отличается больше чем на 2%
 # Стоп-заявка при срабатывании превращается в лимитную по этой цене (SELL ниже
@@ -192,6 +193,34 @@ def atr_pct_for(symbol: str) -> float | None:
     if not sec:
         return None
     return _atr_pct_map().get(sec)
+
+
+def plan_levels_from_journal(symbol: str, journal: Path | None = None) -> dict | None:
+    """Последний план автоторговли по символу: {'stop': ..., 'target': ...}.
+
+    Если заявка исполнилась, а защиту поставить не успели, контроль позиций
+    берёт стоп из плана сделки (1.2 ATR), а не аварийный STOP_LOSS_FRAC 0.5%.
+    """
+    path = journal or JOURNAL
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[-200:]
+    except OSError:
+        return None
+    sym = norm_symbol(symbol)
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("action") != "autotrade":
+            continue
+        if norm_symbol(row.get("symbol") or "") != sym:
+            continue
+        plan = row.get("plan") or {}
+        stop, target = num(plan.get("stop")), num(plan.get("target"))
+        if stop or target:
+            return {"stop": stop, "target": target, "setup": plan.get("setup"), "ts": row.get("ts")}
+    return None
 
 
 def _tp_target(entry: float | None, last: float | None, symbol: str | None = None,
@@ -574,7 +603,14 @@ def place_stops_for_unprotected(c: FinamClient, skip: set[str] | None = None) ->
         last = _fresh_last(c, sym, num(p.get("current_price")))
         if not last:
             continue
-        if short:
+        plan = plan_levels_from_journal(sym)
+        plan_sl = num(plan.get("stop")) if plan else 0.0
+        plan_tp = num(plan.get("target")) if plan else 0.0
+        sl_note = "аварийный 0.5%"
+        if plan_sl and ((short and plan_sl > last) or (not short and 0 < plan_sl < last)):
+            target_sl = plan_sl
+            sl_note = "план ATR"
+        elif short:
             target_sl = round(max(entry or last, last) * (1.0 + STOP_LOSS_FRAC), 4)
             if target_sl <= last:
                 continue
@@ -582,12 +618,16 @@ def place_stops_for_unprotected(c: FinamClient, skip: set[str] | None = None) ->
             target_sl = round(min(entry or last, last) * (1.0 - STOP_LOSS_FRAC), 4)
             if target_sl >= last:
                 continue
-        tp_target = _tp_target(entry, last, sym, short)
+        tp_target = None
+        if plan_tp and ((short and plan_tp < last) or (not short and plan_tp > last)):
+            tp_target = plan_tp
+        if not tp_target:
+            tp_target = _tp_target(entry, last, sym, short)
         covered_tp = sum(o["tp_qty"] for o in orders if o["tp"] > 0 and _order_side(o) == want)
         if tp_target and covered_tp + missing > volume:
             tp_target = None  # тейк уже покрыт отдельной заявкой — не дублируем
         if _place_protection(c, sym, missing, last, target_sl, tp_target,
-                             f"stop loss (top-up {missing}/{volume} шт, "
+                             f"stop loss ({sl_note}, top-up {missing}/{volume} шт, "
                              f"было защищено {covered}/{volume})", side=want):
             touched.add(sym)
     return touched
@@ -663,7 +703,7 @@ def write_heartbeat(account: str, positions: list, active_orders: list,
     Пишем в конце main(), когда стопы/тейки уже расставлены и осиротевшие
     SLTP сняты: если скрипт упал посередине, файл останется старым и плитка
     «Стопы и трейлинг» погаснет. Поле mode показывает, какой режим отметился:
-    futures (раз в минуту), stocks (раз в 30 минут) или all (ручной запуск).
+    futures (раз в минуту), stocks (раз в 10 минут) или all (ручной запуск).
     """
     payload = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -781,7 +821,7 @@ def parse_mode(argv: list[str] | None = None) -> str:
     )
     group.add_argument(
         "--stocks-only", action="store_true",
-        help="только акции — cron каждые 30 минут",
+        help="только акции — cron каждые 10 минут",
     )
     args = parser.parse_args(argv)
     if args.futures_only:
