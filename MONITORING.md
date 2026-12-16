@@ -30,11 +30,11 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `/home/kvg/realTrade/trade_metrics.py` | собирает метрики (Finam REST, systemd, mtime файлов, журнал) и атомарно пишет `trade.prom` |
 | `/srv/pantheon/metrics/trade.prom` | файл метрик (каталог 755, файл 644 — его читает `nobody` из контейнера) |
 | `docker-compose.override.yml` → `veles-host` | флаг `--collector.textfile.directory=/host/srv/pantheon/metrics` |
-| `/srv/pantheon/rules/trading.rules.yml` | 7 алертов торгового контура |
+| `/srv/pantheon/rules/trading.rules.yml` | 12 алертов торгового контура |
 | `/srv/pantheon/grafana/dashboards/trading.json` | дашборд «Торговля — realTrade», uid `trading-overview` |
 | `/srv/pantheon/alertmanager.yml` | маршрут `service="trading"` → Telegram, остальное → UI |
-| `control_positions.heartbeat` | отметка успешного прогона `control_positions.py` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки) |
-| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/30 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
+| `control_positions_futures.heartbeat`, `control_positions_stocks.heartbeat` | раздельные отметки успешного прогона `control_positions.py`: минутный `--futures-only` и 10-минутный `--stocks-only` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки); ручной запуск без флагов обновляет оба |
+| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/10 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
 
 ## Метрики
 
@@ -82,7 +82,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 
 | Метрика | Смысл |
 |---|---|
-| `trade_service_up{component="stops"}` | 1, если `control_positions.heartbeat` моложе 10 минут |
+| `trade_service_up{component="stops_futures"}` | 1, если `control_positions_futures.heartbeat` моложе 5 минут |
+| `trade_service_up{component="stops_stocks"}` | 1, если `control_positions_stocks.heartbeat` моложе 25 минут |
 | `trade_service_up{component="analysis"}` | 1, если `analysis_latest.md` моложе 2 часов |
 | `trade_service_age_seconds{component}` | возраст доказательства жизни, сек |
 | `trade_mcp_up{target="finam"}` | HTTPS-шлюз `https://ai.finam.ru/mcp` отвечает |
@@ -91,14 +92,21 @@ textfile-коллектором. Это дешевле и надёжнее от�
 
 Как устроены пробы:
 
-- **Стопы.** `control_positions.py` работает в двух cron-режимах:
-  `--futures-only` каждую минуту (фьючерсы, шаги трейлинга Si 100 пп / BR 10 пп)
-  и `--stocks-only` каждые 30 минут (акции), оба под общим `flock`. В конце
-  успешного прогона любой режим пишет `control_positions.heartbeat` (в JSON
-  есть поле `mode`). Минутный фьючерсный прогон держит heartbeat свежим,
-  поэтому порог 10 минут: если минутный cron умер, плитка гаснет через 10
-  минут; пропуск акционного прогона в 30 минут heartbeat не роняет (его
-  обновляет фьючерсный), а падение посередине прогона оставляет старый файл.
+- **Стопы.** `control_positions.py` работает в двух cron-режимах и пишет
+  **раздельные** heartbeat-файлы, чтобы режимы не маскировали падение друг
+  друга:
+  - `--futures-only` каждую минуту (фьючерсы, шаги трейлинга Si 100 пп /
+    BR 10 пп) → `control_positions_futures.heartbeat`, порог **5 минут**
+    (5 пропущенных минутных прогонов). На дашборд выведены **только акции**;
+    падение фьючерсного режима поднимает critical-алерт
+    `TradeFuturesStopsStale`, который уходит в Telegram (`service="trading"`);
+  - `--stocks-only` каждые 10 минут (акции: стопы, TP 2.5 ATR, трейлинг) →
+    `control_positions_stocks.heartbeat`, порог **25 минут** (один пропуск
+    10-минутного cron + запас 15 минут) — это плитка «Стопы и трейлинг
+    (акции)» на дашборде;
+  - ручной запуск без флагов (`all`) обновляет оба файла, чтобы ручной прогон
+    не выглядел как «cron молчит».
+  Падение посередине прогона оставляет старый файл — метрика гаснет.
 - **Анализ и сделки.** `generate_analysis_report.py` (cron в :20 каждый час)
   перезаписывает `analysis_latest.md`; порог 2 часа = один пропуск прощаем,
   два подряд — нет.
@@ -154,7 +162,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeEquityDrawdown7d` | `equity / max_over_time(equity[7d]) < 0.9` 15 мин | warning | просадка портфеля больше 10% за неделю |
 | `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
 | `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |
-| `TradeStopsServiceStale` | `trade_service_up{component="stops"} == 0` 10 мин | critical | стопы/трейлинг не переставляются (heartbeat старше 10 мин) — позиции могут остаться без защиты |
+| `TradeFuturesStopsStale` | `trade_service_up{component="stops_futures"} == 0` 5 мин | critical | минутный cron фьючерсов не ходит: стопы/трейлинг фьючерсов не переставляются; уходит в Telegram (на дашборде плитки нет намеренно) |
+| `TradeStocksStopsStale` | `trade_service_up{component="stops_stocks"} == 0` 10 мин | critical | 10-минутный cron акций не ходит (heartbeat старше 25 мин): стопы/трейлинг акций не переставляются |
 | `TradeAnalysisServiceStale` | `trade_service_up{component="analysis"} == 0` 30 мин | warning | анализ и автоторговля стоят: новые сделки не открываются |
 
 Порог 26 часов выбран намеренно: отчёт строится дважды в сутки, поэтому
@@ -179,7 +188,8 @@ curl -s http://127.0.0.1:9101/metrics | grep '^trade_' | head
 # плитки счёта и живости
 grep -E '^trade_(mcp|service|positions_protected|positions_unprotected)' \
   /srv/pantheon/metrics/trade.prom
-cat /home/kvg/realTrade/control_positions.heartbeat
+cat /home/kvg/realTrade/control_positions_futures.heartbeat
+cat /home/kvg/realTrade/control_positions_stocks.heartbeat
 
 # Prometheus видит метрики и правила
 curl -s --get --data-urlencode 'query=trade_equity_rub' http://localhost:9090/api/v1/query

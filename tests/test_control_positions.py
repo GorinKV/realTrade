@@ -695,3 +695,36 @@ def test_unprotected_falls_back_to_emergency_when_plan_stop_above_price(monkeypa
     control_positions.place_stops_for_unprotected(client)
     assert client.placed[0]["sl"] == 94.525
     assert "аварийный" in client.placed[0]["comment"]
+
+
+def test_heartbeat_split_by_mode(monkeypatch, tmp_path):
+    """Каждый режим пишет свой heartbeat, ручной all — оба файла."""
+    files = {
+        "futures": tmp_path / "control_positions_futures.heartbeat",
+        "stocks": tmp_path / "control_positions_stocks.heartbeat",
+    }
+    monkeypatch.setattr(control_positions, "HEARTBEAT_FILES", files)
+
+    positions = [{"symbol": "SBER@MISX", "quantity": "10"}]
+    control_positions.write_heartbeat("950034", positions, [{}, {}], "futures")
+    assert files["futures"].exists() and not files["stocks"].exists()
+    import json
+    payload = json.loads(files["futures"].read_text(encoding="utf-8"))
+    assert payload["mode"] == "futures"
+    assert payload["positions"] == 1 and payload["active_orders"] == 2
+
+    control_positions.write_heartbeat("950034", positions, [], "stocks")
+    assert files["stocks"].exists()
+    assert json.loads(files["stocks"].read_text(encoding="utf-8"))["mode"] == "stocks"
+    # фьючерсный файл не тронут акционным режимом
+    fut_mtime = files["futures"].stat().st_mtime_ns
+    control_positions.write_heartbeat("950034", positions, [], "stocks")
+    assert files["futures"].stat().st_mtime_ns == fut_mtime
+
+    # ручной запуск (all) обновляет оба файла
+    files["futures"].unlink()
+    files["stocks"].unlink()
+    control_positions.write_heartbeat("950034", positions, [], "all")
+    assert files["futures"].exists() and files["stocks"].exists()
+    assert json.loads(files["futures"].read_text(encoding="utf-8"))["mode"] == "all"
+    assert json.loads(files["stocks"].read_text(encoding="utf-8"))["mode"] == "all"

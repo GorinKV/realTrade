@@ -31,9 +31,14 @@ import screener
 from finam_client import FinamClient, norm_symbol, num
 from pretrade import load_config
 
-# Отметка «сервис жив» для Пантеона: по её mtime считается
-# trade_service_up{service="stops"} (см. trade_metrics.py).
-HEARTBEAT_FILE = Path(__file__).with_name("control_positions.heartbeat")
+# Отметки «сервис жив» для Пантеона, отдельно по режимам: по mtime считается
+# trade_service_up{component="stops_futures"|"stops_stocks"} (см. trade_metrics.py).
+# Раздельные файлы нужны, чтобы падение минутного фьючерсного cron не маскировалось
+# свежим акционным heartbeat (и наоборот).
+HEARTBEAT_FILES = {
+    "futures": Path(__file__).with_name("control_positions_futures.heartbeat"),
+    "stocks": Path(__file__).with_name("control_positions_stocks.heartbeat"),
+}
 
 AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
@@ -701,9 +706,15 @@ def write_heartbeat(account: str, positions: list, active_orders: list,
     """Сохранить отметку успешного прогона: доказательство жизни для Пантеона.
 
     Пишем в конце main(), когда стопы/тейки уже расставлены и осиротевшие
-    SLTP сняты: если скрипт упал посередине, файл останется старым и плитка
-    «Стопы и трейлинг» погаснет. Поле mode показывает, какой режим отметился:
-    futures (раз в минуту), stocks (раз в 10 минут) или all (ручной запуск).
+    SLTP сняты: если скрипт упал посередине, файл останется старым и
+    соответствующая метрика trade_service_up погаснет.
+
+    Режимы пишут в разные файлы:
+      * futures — control_positions_futures.heartbeat (cron раз в минуту);
+      * stocks  — control_positions_stocks.heartbeat (cron раз в 30 минут);
+      * all     — ручной запуск, оба блока сразу: обновляет оба файла, чтобы
+                  не поднимать ложную тревогу «cron не ходит» после ручного прогона.
+    Поле mode в JSON показывает, какой режим отметился (futures / stocks / all).
     """
     payload = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -715,9 +726,10 @@ def write_heartbeat(account: str, positions: list, active_orders: list,
         ),
         "active_orders": len(active_orders or []),
     }
-    HEARTBEAT_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    targets = list(HEARTBEAT_FILES.values()) if mode == "all" else [HEARTBEAT_FILES[mode]]
+    text = json.dumps(payload, ensure_ascii=False) + "\n"
+    for path in targets:
+        path.write_text(text, encoding="utf-8")
 
 
 def _snapshot(c: FinamClient, attempts: int = 4) -> tuple[dict, list]:

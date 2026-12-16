@@ -64,25 +64,54 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     import os
     import time
 
-    heartbeat = tmp_path / "control_positions.heartbeat"
-    heartbeat.write_text("{}", encoding="utf-8")
+    futures_hb = tmp_path / "control_positions_futures.heartbeat"
+    stocks_hb = tmp_path / "control_positions_stocks.heartbeat"
+    futures_hb.write_text("{}", encoding="utf-8")
+    stocks_hb.write_text("{}", encoding="utf-8")
     report = tmp_path / "analysis_latest.md"
     report.write_text("отчёт", encoding="utf-8")
     old = time.time() - 3 * 3600
     os.utime(report, (old, old))
 
-    monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT", heartbeat)
-    monkeypatch.setattr(trade_metrics, "STOPS_MAX_AGE", 25 * 60)
+    monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT_FUTURES", futures_hb)
+    monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT_STOCKS", stocks_hb)
+    monkeypatch.setattr(trade_metrics, "STOPS_FUTURES_MAX_AGE", 5 * 60)
+    monkeypatch.setattr(trade_metrics, "STOPS_STOCKS_MAX_AGE", 25 * 60)
     monkeypatch.setattr(trade_metrics, "ANALYSIS_DIR", tmp_path)
 
     m = trade_metrics.Metrics()
     trade_metrics.collect_service_health(m)
     text = m.text()
-    assert 'trade_service_up{mythos="veles",service="trading",component="stops"} 1' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 1' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="analysis"} 0' in text
 
-    # пропал heartbeat — сервис стопов считается мёртвым, а не «неизвестным»
-    heartbeat.unlink()
+    # упал минутный фьючерсный cron — акционный heartbeat свежий, но
+    # stops_futures обязан погаснуть, а stops_stocks остаться живым
+    futures_hb.unlink()
     m = trade_metrics.Metrics()
     trade_metrics.collect_service_health(m)
-    assert 'trade_service_up{mythos="veles",service="trading",component="stops"} 0' in m.text()
+    text = m.text()
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 0' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
+
+    # старый акционный heartbeat (старше 25 минут) — stocks гаснет
+    futures_hb.write_text("{}", encoding="utf-8")
+    old = time.time() - 30 * 60
+    os.utime(stocks_hb, (old, old))
+    m = trade_metrics.Metrics()
+    trade_metrics.collect_service_health(m)
+    text = m.text()
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 1' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 0' in text
+
+    # порог: акционный heartbeat 20 минут назад ещё жив, фьючерсный 6 минут — уже нет
+    fresh = time.time() - 20 * 60
+    os.utime(stocks_hb, (fresh, fresh))
+    late = time.time() - 6 * 60
+    os.utime(futures_hb, (late, late))
+    m = trade_metrics.Metrics()
+    trade_metrics.collect_service_health(m)
+    text = m.text()
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 0' in text

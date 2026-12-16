@@ -9,3 +9,5 @@ trailing_state_ngz6.json
 trailing_ngz6.log
 tg_bridge_state.json
 control_positions.heartbeat
+control_positions_futures.heartbeat
+control_positions_stocks.heartbeat

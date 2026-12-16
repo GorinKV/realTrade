@@ -42,11 +42,15 @@ SERVICES = ("atr-report", "universal-bot")
 ATR_URL = "https://127.0.0.1:9443/docs"
 
 # --- торговые сервисы: heartbeat-файлы и допустимое отставание ---
-# control_positions.py в режиме --futures-only ходит каждую минуту (акции —
-# режим --stocks-only раз в 30 минут, но heartbeat пишет любой режим), поэтому
-# 10 минут без обновления — это уже десять пропущенных минутных прогонов.
-CONTROL_HEARTBEAT = BASE / "control_positions.heartbeat"
-STOPS_MAX_AGE = 10 * 60
+# Два режима control_positions.py пишут каждый свой heartbeat:
+#   * --futures-only ходит каждую минуту → 5 минут без отметки = 5 пропущенных
+#     прогонов; это критично, стопы фьючерсов не трейлятся;
+#   * --stocks-only ходит раз в 10 минут → 25 минут = один пропуск с запасом
+#     15 минут (сам прогон может идти десятки секунд).
+CONTROL_HEARTBEAT_FUTURES = BASE / "control_positions_futures.heartbeat"
+CONTROL_HEARTBEAT_STOCKS = BASE / "control_positions_stocks.heartbeat"
+STOPS_FUTURES_MAX_AGE = 5 * 60
+STOPS_STOCKS_MAX_AGE = 25 * 60
 # generate_analysis_report.py (анализ + автоторговля) ходит раз в час,
 # один пропуск не должен тушить плитку, поэтому 2 часа.
 ANALYSIS_MAX_AGE = 2 * 3600
@@ -268,8 +272,10 @@ def collect_service_health(m: Metrics) -> None:
     """
     now = time.time()
     checks = {
-        # control_positions.py: стопы, тейки и трейлинг
-        "stops": (CONTROL_HEARTBEAT, STOPS_MAX_AGE),
+        # control_positions.py --futures-only: стопы, тейки и трейлинг фьючерсов
+        "stops_futures": (CONTROL_HEARTBEAT_FUTURES, STOPS_FUTURES_MAX_AGE),
+        # control_positions.py --stocks-only: стопы, тейки и трейлинг акций
+        "stops_stocks": (CONTROL_HEARTBEAT_STOCKS, STOPS_STOCKS_MAX_AGE),
         # generate_analysis_report.py: анализ рынка + автоторговля
         "analysis": (ANALYSIS_DIR / "analysis_latest.md", ANALYSIS_MAX_AGE),
     }
