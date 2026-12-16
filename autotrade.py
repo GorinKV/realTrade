@@ -28,6 +28,9 @@ from pretrade import load_config, preflight, preflight_sltp
 
 MSK = ZoneInfo("Europe/Moscow")
 JOURNAL = Path(__file__).with_name("trades_journal.jsonl")
+# Стоп-заявка при срабатывании уходит лимитом на 5% хуже уровня: рыночную
+# брокер отклоняет по части бумаг («Market orders are not permitted»).
+SL_LIMIT_SLIPPAGE_FRAC = 0.05
 
 AUTOTRADE_DEFAULTS: dict = {
     "enabled": True,
@@ -373,6 +376,15 @@ def protection_levels(client: FinamClient, symbol: str, entry: float, plan: dict
     sl, tp = plan.get("stop"), plan.get("target")
     extra: dict = {}
     if not is_futures(symbol):
+        # Шаг цены: MVID (шаг 0.05) отклоняет SL 39.87 как «неверное значение
+        # SLActivationPrice» — уровень плана нужно привести к шагу бумаги.
+        try:
+            tick = futures_rules.tick_size(client.asset(symbol))
+        except Exception:  # noqa: BLE001 - без шага ставим как есть
+            tick = 0.0
+        if tick > 0:
+            sl = futures_rules.align(sl, tick) if sl else sl
+            tp = futures_rules.align(tp, tick) if tp else tp
         return sl, tp, plan, extra
     pts = futures_stop_points(trades_cfg, symbol)
     if not pts:
@@ -492,8 +504,17 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         if sl and tp:
             sverdict = preflight_sltp(client, symbol, quantity, sl_price=sl, tp_price=tp, now=now)
             if sverdict.ok:
-                sltp = client.place_sltp(symbol, "SELL", quantity, sl_price=sl, tp_price=tp, comment="autotrade")
-                result["sltp"] = {"order_id": sltp.get("order_id"), "status": sltp.get("status"), "sl": sl, "tp": tp}
+                try:
+                    tick = futures_rules.tick_size(client.asset(symbol))
+                    sl_limit = futures_rules.align(sl * (1.0 - SL_LIMIT_SLIPPAGE_FRAC), tick)
+                    sltp = client.place_sltp(
+                        symbol, "SELL", quantity, sl_price=sl, tp_price=tp,
+                        sl_limit_price=sl_limit, comment="autotrade",
+                    )
+                    result["sltp"] = {"order_id": sltp.get("order_id"), "status": sltp.get("status"),
+                                      "sl": sl, "tp": tp, "limit": sl_limit}
+                except Exception as exc:  # noqa: BLE001 - сделку уже совершили, журнал важнее
+                    result["sltp"] = {"error": f"{type(exc).__name__}: {exc}", "sl": sl, "tp": tp}
             else:
                 result["sltp"] = {"error": [c.detail for c in sverdict.failures]}
         elif "sltp" not in result:

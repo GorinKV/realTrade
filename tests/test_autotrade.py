@@ -266,3 +266,17 @@ def test_wait_for_fill_times_out_without_sleep():
     c = _FillClient([{"status": "ORDER_STATUS_NEW", "executed_quantity": {"value": "0"}}])
     res = autotrade.wait_for_fill(c, "1", 13, timeout_s=0, poll_s=0)
     assert res["filled"] is False and res.get("timeout") is True
+
+
+class _StepClient:
+    """Клиент-заглушка: шаг цены акции 0.05 (MVID: min_step 5, decimals 2)."""
+
+    def asset(self, symbol):
+        return {"min_step": "5", "decimals": 2}
+
+
+def test_protection_levels_stock_aligns_to_price_step():
+    """План 39.87 при шаге 0.05 брокер отклоняет — уровень приводится к 39.85."""
+    plan = {"stop": 39.87, "target": 47.51}
+    sl, tp, _, _ = autotrade.protection_levels(_StepClient(), "MVID@MISX", 42.5, plan, {})
+    assert sl == 39.85 and tp == 47.5
