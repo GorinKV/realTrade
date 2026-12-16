@@ -45,12 +45,12 @@ ATR_URL = "https://127.0.0.1:9443/docs"
 # Два режима control_positions.py пишут каждый свой heartbeat:
 #   * --futures-only ходит каждую минуту → 5 минут без отметки = 5 пропущенных
 #     прогонов; это критично, стопы фьючерсов не трейлятся;
-#   * --stocks-only ходит раз в 10 минут → 25 минут = один пропуск с запасом
+#   * --stocks-only ходит раз в 30 минут → 45 минут = один пропуск с запасом
 #     15 минут (сам прогон может идти десятки секунд).
 CONTROL_HEARTBEAT_FUTURES = BASE / "control_positions_futures.heartbeat"
 CONTROL_HEARTBEAT_STOCKS = BASE / "control_positions_stocks.heartbeat"
 STOPS_FUTURES_MAX_AGE = 5 * 60
-STOPS_STOCKS_MAX_AGE = 25 * 60
+STOPS_STOCKS_MAX_AGE = 45 * 60
 # generate_analysis_report.py (анализ + автоторговля) ходит раз в час,
 # один пропуск не должен тушить плитку, поэтому 2 часа.
 ANALYSIS_MAX_AGE = 2 * 3600

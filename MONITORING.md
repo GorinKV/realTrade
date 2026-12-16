@@ -33,8 +33,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `/srv/pantheon/rules/trading.rules.yml` | 12 алертов торгового контура |
 | `/srv/pantheon/grafana/dashboards/trading.json` | дашборд «Торговля — realTrade», uid `trading-overview` |
 | `/srv/pantheon/alertmanager.yml` | маршрут `service="trading"` → Telegram, остальное → UI |
-| `control_positions_futures.heartbeat`, `control_positions_stocks.heartbeat` | раздельные отметки успешного прогона `control_positions.py`: минутный `--futures-only` и 10-минутный `--stocks-only` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки); ручной запуск без флагов обновляет оба |
-| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/10 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
+| `control_positions_futures.heartbeat`, `control_positions_stocks.heartbeat` | раздельные отметки успешного прогона `control_positions.py`: минутный `--futures-only` и 30-минутный `--stocks-only` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки); ручной запуск без флагов обновляет оба |
+| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/30 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
 
 ## Метрики
 
@@ -83,7 +83,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | Метрика | Смысл |
 |---|---|
 | `trade_service_up{component="stops_futures"}` | 1, если `control_positions_futures.heartbeat` моложе 5 минут |
-| `trade_service_up{component="stops_stocks"}` | 1, если `control_positions_stocks.heartbeat` моложе 25 минут |
+| `trade_service_up{component="stops_stocks"}` | 1, если `control_positions_stocks.heartbeat` моложе 45 минут |
 | `trade_service_up{component="analysis"}` | 1, если `analysis_latest.md` моложе 2 часов |
 | `trade_service_age_seconds{component}` | возраст доказательства жизни, сек |
 | `trade_mcp_up{target="finam"}` | HTTPS-шлюз `https://ai.finam.ru/mcp` отвечает |
@@ -100,9 +100,9 @@ textfile-коллектором. Это дешевле и надёжнее от�
     (5 пропущенных минутных прогонов). На дашборд выведены **только акции**;
     падение фьючерсного режима поднимает critical-алерт
     `TradeFuturesStopsStale`, который уходит в Telegram (`service="trading"`);
-  - `--stocks-only` каждые 10 минут (акции: стопы, TP 2.5 ATR, трейлинг) →
-    `control_positions_stocks.heartbeat`, порог **25 минут** (один пропуск
-    10-минутного cron + запас 15 минут) — это плитка «Стопы и трейлинг
+  - `--stocks-only` каждые 30 минут (акции: стопы, TP 2.5 ATR, трейлинг) →
+    `control_positions_stocks.heartbeat`, порог **45 минут** (один пропуск
+    30-минутного cron + запас 15 минут) — это плитка «Стопы и трейлинг
     (акции)» на дашборде;
   - ручной запуск без флагов (`all`) обновляет оба файла, чтобы ручной прогон
     не выглядел как «cron молчит».
@@ -163,7 +163,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
 | `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |
 | `TradeFuturesStopsStale` | `trade_service_up{component="stops_futures"} == 0` 5 мин | critical | минутный cron фьючерсов не ходит: стопы/трейлинг фьючерсов не переставляются; уходит в Telegram (на дашборде плитки нет намеренно) |
-| `TradeStocksStopsStale` | `trade_service_up{component="stops_stocks"} == 0` 10 мин | critical | 10-минутный cron акций не ходит (heartbeat старше 25 мин): стопы/трейлинг акций не переставляются |
+| `TradeStocksStopsStale` | `trade_service_up{component="stops_stocks"} == 0` 15 мин | critical | 30-минутный cron акций не ходит (heartbeat старше 45 мин): стопы/трейлинг акций не переставляются |
 | `TradeAnalysisServiceStale` | `trade_service_up{component="analysis"} == 0` 30 мин | warning | анализ и автоторговля стоят: новые сделки не открываются |
 
 Порог 26 часов выбран намеренно: отчёт строится дважды в сутки, поэтому

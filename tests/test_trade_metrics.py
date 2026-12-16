@@ -76,7 +76,7 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT_FUTURES", futures_hb)
     monkeypatch.setattr(trade_metrics, "CONTROL_HEARTBEAT_STOCKS", stocks_hb)
     monkeypatch.setattr(trade_metrics, "STOPS_FUTURES_MAX_AGE", 5 * 60)
-    monkeypatch.setattr(trade_metrics, "STOPS_STOCKS_MAX_AGE", 25 * 60)
+    monkeypatch.setattr(trade_metrics, "STOPS_STOCKS_MAX_AGE", 45 * 60)
     monkeypatch.setattr(trade_metrics, "ANALYSIS_DIR", tmp_path)
 
     m = trade_metrics.Metrics()
@@ -95,9 +95,9 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 0' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
 
-    # старый акционный heartbeat (старше 25 минут) — stocks гаснет
+    # старый акционный heartbeat (старше 45 минут) — stocks гаснет
     futures_hb.write_text("{}", encoding="utf-8")
-    old = time.time() - 30 * 60
+    old = time.time() - 50 * 60
     os.utime(stocks_hb, (old, old))
     m = trade_metrics.Metrics()
     trade_metrics.collect_service_health(m)
@@ -105,8 +105,8 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 1' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 0' in text
 
-    # порог: акционный heartbeat 20 минут назад ещё жив, фьючерсный 6 минут — уже нет
-    fresh = time.time() - 20 * 60
+    # порог: акционный heartbeat 40 минут назад ещё жив, фьючерсный 6 минут — уже нет
+    fresh = time.time() - 40 * 60
     os.utime(stocks_hb, (fresh, fresh))
     late = time.time() - 6 * 60
     os.utime(futures_hb, (late, late))
