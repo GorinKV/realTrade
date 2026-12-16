@@ -280,3 +280,74 @@ def test_protection_levels_stock_aligns_to_price_step():
     plan = {"stop": 39.87, "target": 47.51}
     sl, tp, _, _ = autotrade.protection_levels(_StepClient(), "MVID@MISX", 42.5, plan, {})
     assert sl == 39.85 and tp == 47.5
+
+
+# -- правило «второй раз»: купить тот же тикер, если нет других кандидатов -----
+
+def _ord(symbol, side, ts="2026-11-24T09:00:00Z", executed="1"):
+    return {
+        "order": {"symbol": symbol, "side": side},
+        "executed_quantity": {"value": executed},
+        "transact_at": ts,
+    }
+
+
+def test_today_buys_by_symbol_counts_only_buys_today():
+    orders = [
+        _ord("AAA@MISX", "SIDE_BUY"),
+        _ord("AAA@MISX", "SIDE_SELL"),
+        _ord("AAA@MISX", "SIDE_BUY", ts="2026-11-23T09:00:00Z"),  # вчера
+        _ord("BBB@MISX", "SIDE_SELL"),
+        _ord("CCC@MISX", "SIDE_BUY", executed="0"),               # не исполнена
+    ]
+    assert autotrade.today_buys_by_symbol(orders, NOW) == {"AAA@MISX": 1}
+
+
+def _stub_maybe(monkeypatch, orders, calls):
+    monkeypatch.setattr(
+        autotrade, "check_rule",
+        lambda client, cfg, now=None: {"allowed": True, "reason": "ok",
+                                       "trades_today": 1, "load_pct": 5.0},
+    )
+
+    def fake_execute(client, cand, cfg, now=None):
+        calls.append(cand["ticker"])
+        return {"status": "placed", "symbol": cand["ticker"], "quantity": 1,
+                "lots": 1, "size_pct": 10.0, "order_status": "ORDER_STATUS_NEW"}
+
+    monkeypatch.setattr(autotrade, "execute", fake_execute)
+
+    class C:
+        def orders(self):
+            return orders
+
+    return C()
+
+
+def test_maybe_trade_allows_second_buy_when_no_fresh_candidates(monkeypatch):
+    calls: list[str] = []
+    orders = [_ord("AAA@MISX", "SIDE_BUY")]
+    client = _stub_maybe(monkeypatch, orders, calls)
+    res = autotrade.maybe_trade(client, [_cand("AAA")], autotrade_cfg(), NOW)
+    assert res["traded"] is True and res["repeat"] is True
+    assert calls == ["AAA"]
+
+
+def test_maybe_trade_prefers_fresh_candidate_over_repeat(monkeypatch):
+    calls: list[str] = []
+    orders = [_ord("OLD@MISX", "SIDE_BUY")]
+    client = _stub_maybe(monkeypatch, orders, calls)
+    res = autotrade.maybe_trade(
+        client, [_cand("OLD", score=90), _cand("NEW", score=60)], autotrade_cfg(), NOW
+    )
+    assert res["traded"] is True and res["repeat"] is False
+    assert calls == ["NEW"]
+
+
+def test_maybe_trade_blocks_third_buy_of_same_symbol(monkeypatch):
+    calls: list[str] = []
+    orders = [_ord("AAA@MISX", "SIDE_BUY"), _ord("AAA@MISX", "SIDE_BUY",
+                                                  ts="2026-11-24T09:30:00Z")]
+    client = _stub_maybe(monkeypatch, orders, calls)
+    res = autotrade.maybe_trade(client, [_cand("AAA")], autotrade_cfg(), NOW)
+    assert res["traded"] is False and calls == []

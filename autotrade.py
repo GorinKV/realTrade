@@ -38,6 +38,9 @@ AUTOTRADE_DEFAULTS: dict = {
     "max_deposit_load_pct": 95.0,
     "size_pct_of_equity": 10.0,
     "max_trades_per_symbol_per_day": 1,
+    # Второй шанс: если среди «нетронутых» сегодня тикеров нет надёжных
+    # кандидатов, один и тот же тикер можно купить второй раз (до 2 покупок/день).
+    "max_buys_per_symbol_per_day": 2,
     "min_score": 45.0,
     "max_spread_pct": 0.25,
     "min_move_pct": 1.5,
@@ -101,6 +104,35 @@ def today_traded_symbols(orders: list[dict], now: datetime | None = None) -> set
         symbol = body.get("symbol") or (order.get("sltp_order") or {}).get("symbol")
         if symbol:
             out.add(symbol)
+    return out
+
+
+def today_buys_by_symbol(orders: list[dict], now: datetime | None = None) -> dict[str, int]:
+    """Сколько исполненных покупок (SIDE_BUY) по каждому тикеру сегодня (MSK).
+
+    Нужно для правила «второй раз»: тикер можно купить повторно, если
+    сегодняшних покупок по нему меньше max_buys_per_symbol_per_day (2).
+    """
+    today = _today(now)
+    out: dict[str, int] = {}
+    for order in orders:
+        if (num(order.get("executed_quantity"), 0.0) or 0.0) <= 0:
+            continue
+        ts = order.get("transact_at") or order.get("accept_at") or ""
+        try:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(MSK)
+        except ValueError:
+            continue
+        if dt.date().isoformat() != today:
+            continue
+        body = order.get("order") or {}
+        side = str(body.get("side") or order.get("side") or "").upper()
+        if side not in ("SIDE_BUY", "BUY"):
+            continue
+        symbol = body.get("symbol") or (order.get("sltp_order") or {}).get("symbol")
+        if symbol:
+            sym = norm_symbol(symbol)
+            out[sym] = out.get(sym, 0) + 1
     return out
 
 
@@ -531,21 +563,46 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
 
 
 def maybe_trade(client: FinamClient, candidates: list[dict], cfg: dict | None = None, now: datetime | None = None) -> dict:
-    """Проверить правило и, если можно, совершить одну сделку 1 лотом."""
+    """Проверить правило и, если можно, совершить одну сделку.
+
+    Сначала — только тикеры, по которым сегодня сделок не было. Если среди
+    них нет надёжных кандидатов, разрешается вторая покупка уже купленного
+    сегодня тикера (`max_buys_per_symbol_per_day`, по умолчанию 2).
+    """
     cfg = autotrade_cfg(cfg)
     state = check_rule(client, cfg, now)
     if not state["allowed"]:
         return {"traded": False, "state": state}
 
-    traded_today = today_traded_symbols(client.orders(), now)
+    orders = client.orders()
+    traded_today = today_traded_symbols(orders, now)
     limit_per_symbol = int(cfg.get("max_trades_per_symbol_per_day", 1))
+    fresh = candidates
     if limit_per_symbol > 0:
-        candidates = [c for c in candidates if norm_symbol(c["ticker"]) not in traded_today]
-    best = pick_best(candidates, cfg)
+        fresh = [c for c in candidates if norm_symbol(c["ticker"]) not in traded_today]
+    best = pick_best(fresh, cfg)
+    repeat = False
+    if best is None:
+        max_buys = int(cfg.get("max_buys_per_symbol_per_day", 2))
+        if max_buys > limit_per_symbol:
+            bought = today_buys_by_symbol(orders, now)
+            retry = [
+                c for c in candidates
+                if bought.get(norm_symbol(c["ticker"]), 0) < max_buys
+            ]
+            best = pick_best(retry, cfg)
+            repeat = best is not None
     if best is None:
         return {"traded": False, "state": state, "reason": "нет кандидатов, проходящих критерии надёжности"}
     result = execute(client, best, cfg, now)
-    return {"traded": result.get("status") == "placed", "state": state, "pick": best.get("ticker"), "result": result}
+    if repeat:
+        result["repeat_buy"] = True
+        result["repeat_reason"] = (
+            f"свободных тикеров нет — вторая покупка {best.get('ticker')} "
+            f"(лимит {cfg.get('max_buys_per_symbol_per_day')} покупки/день)"
+        )
+    return {"traded": result.get("status") == "placed", "state": state,
+            "pick": best.get("ticker"), "repeat": repeat, "result": result}
 
 
 def render(result: dict) -> str:
@@ -556,6 +613,8 @@ def render(result: dict) -> str:
     ]
     if result.get("pick"):
         lines.append(f"  выбран: {result['pick']}")
+    if result.get("repeat"):
+        lines.append(f"  повторная покупка: {result.get('pick')} (свободных тикеров нет)")
     if not result.get("traded") and result.get("reason"):
         lines.append(f"  причина: {result['reason']}")
     res = result.get("result") or {}
