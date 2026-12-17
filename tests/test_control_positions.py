@@ -818,3 +818,27 @@ def test_warm_atr_uses_position_tickers(monkeypatch):
     ])
     control_positions.warm_atr_for_positions(client)
     assert seen == [["SBER@MISX", "LKOH@MISX"]]
+
+
+def test_futures_limit_price_uses_smaller_slippage(monkeypatch):
+    """Фьючерсный лимит стопа — 0.5%, а не 5%: иначе биржа отклоняет по коридору."""
+    monkeypatch.setattr(control_positions, "_tick_size", lambda c, s: 0.1)
+    client = FakeClient(positions=[_pos("GNH7@RTSX", -3, 3766.6, 3788.6, -551.73)])
+    assert control_positions._sl_limit_price(client, "GNH7@RTSX", 3806.6, "SIDE_BUY") == 3825.7
+    # для акций прежние 5%
+    assert control_positions._sl_limit_price(client, "T@MISX", 100.0, "SIDE_BUY") == 105.0
+
+
+def test_futures_gold_family_is_managed_by_points(monkeypatch):
+    """GOLDM (GN): 400 пп = 40 USD при шаге 0.1; шорт GNH7 получает SL/TP."""
+    cfg = {"futures_stops": {"GN": 400}, "futures_trail": {"GN": 100}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    monkeypatch.setattr(control_positions, "_tick_size", lambda c, s: 0.1)
+    client = FakeClient(positions=[_pos("GNH7@RTSX", -3, 3766.6, 3788.6, -551.73)])
+    assert control_positions.manage_futures(client) == {"GNH7@RTSX"}
+    p = client.placed[0]
+    assert p["side"] == "SIDE_BUY"
+    assert p["sl"] == 3806.6
+    assert p["tp"] == 3706.6
+    assert p["limit"] == 3825.7
+    assert "SL 400 пп" in p["comment"]

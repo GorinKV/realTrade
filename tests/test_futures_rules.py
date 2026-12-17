@@ -73,3 +73,11 @@ def test_trail_shift_counts_steps_after_breakeven():
 def test_trail_shift_br_handles_float_error():
     """BR: 0.70 − 0.30 — в double это 0.39999999999999997, но шагов ровно 4."""
     assert futures_rules.trail_shift(0.70, 0.30, 0.10) == 0.40
+
+
+def test_gold_family_gn_in_config():
+    """GOLDM-фьючерсы (GNH7/GNZ6) входят в семейство GN."""
+    cfg = {"futures_stops": {"GN": 400}, "futures_trail": {"GN": 100}}
+    assert futures_rules.stop_points(cfg, "GNH7@RTSX") == 400
+    assert futures_rules.stop_points(cfg, "GNZ6@RTSX") == 400
+    assert futures_rules.trail_step(cfg, "GNH7@RTSX") == 100

@@ -50,6 +50,9 @@ TP_REPLACE_TOLERANCE = 0.02  # TP переставляем, если урове�
 # стопа, BUY выше). Без лимита брокер шлёт рыночную заявку, а по части бумаг
 # (BAZA: «Market orders are not permitted») она отклоняется — стоп не работает.
 SL_LIMIT_SLIPPAGE_FRAC = 0.05
+# Фьючерсы: ценовой коридор биржи уже, чем 5% — лимит стопа на 5% выше
+# уровня отклонялся с «(10032) Цена заявки вне лимита» (GNH7 17.12).
+FUTURES_SL_LIMIT_SLIPPAGE_FRAC = 0.005
 # Не переставляем стоп ради улучшения меньше 0.15%: иначе каждые 30 минут
 # отмена+новая заявка, разрывы в защите и десятки отклонённых заявок.
 TRAIL_MIN_IMPROVE_FRAC = 0.0015
@@ -171,13 +174,15 @@ def _sl_limit_price(c: FinamClient, sym: str, sl_price: float, side: str) -> flo
     «{37} Invalid value for field: SLPrice».
     """
     tick = _tick_size(c, sym)
+    slippage = (FUTURES_SL_LIMIT_SLIPPAGE_FRAC if sym.upper().endswith("@RTSX")
+                else SL_LIMIT_SLIPPAGE_FRAC)
     if side == "SIDE_BUY":
-        cand = max(sl_price * (1.0 + SL_LIMIT_SLIPPAGE_FRAC), sl_price + tick)
+        cand = max(sl_price * (1.0 + slippage), sl_price + tick)
         cand = math.ceil(cand / tick - 1e-9) * tick
         if cand <= sl_price:
             cand += tick
     else:
-        cand = min(sl_price * (1.0 - SL_LIMIT_SLIPPAGE_FRAC), sl_price - tick)
+        cand = min(sl_price * (1.0 - slippage), sl_price - tick)
         cand = math.floor(cand / tick + 1e-9) * tick
         if cand >= sl_price:
             cand -= tick
