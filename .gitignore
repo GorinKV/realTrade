@@ -12,3 +12,5 @@ control_positions.heartbeat
 control_positions_futures.heartbeat
 control_positions_stocks.heartbeat
 atr_cache.json
+evening_report.cron.log
+trade_journal.cron.log

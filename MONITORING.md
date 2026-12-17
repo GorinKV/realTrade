@@ -132,7 +132,11 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `trade_journal_last_day_net_rub` | net последнего дня в журнале, ₽ |
 
 Журнал обновляется cron-задачей в 19:05, поэтому «последний день» — это
-последняя завершённая сессия, а не текущая.
+последняя завершённая сессия, а не текущая. Вечерний отчёт (19:00) и журнал
+(19:05) идут в одно время с часовым анализом; при сбое Finam API они
+повторяются до 3 раз с паузой 60 с (`--attempts 3 --retry-delay 60`), а вывод
+cron пишется в `evening_report.cron.log` / `trade_journal.cron.log` в
+`/home/kvg/realTrade`.
 
 ## Дашборд «Обзор Пантеона»
 
@@ -157,8 +161,8 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeServiceDown` | `trade_systemd_up == 0` 2 мин | critical | упал `atr-report` или `universal-bot` |
 | `TradeAtrReportDown` | `trade_http_up{target="atr-report"} == 0` 10 мин | warning | HTTPS-сервис ATR не отвечает |
 | `TradeMetricsStale` | `time() - node_textfile_mtime_seconds{file=~".*/trade\\.prom"} > 900` 5 мин | critical | cron экспортёра не выполняется или падает |
-| `TradeEveningReportStale` | возраст `evening_report` > 26 ч, 30 мин | warning | пропущены оба запуска 06:50/19:00 |
-| `TradeJournalStale` | возраст `trade_journal` > 26 ч, 30 мин | warning | cron 19:05 не отработал |
+| `TradeEveningReportStale` | возраст `evening_report` > 26 ч, 30 мин | warning | пропущены оба запуска 06:50/19:00; ошибки — в `evening_report.cron.log` |
+| `TradeJournalStale` | возраст `trade_journal` > 26 ч, 30 мин | warning | cron 19:05 не отработал; ошибки — в `trade_journal.cron.log` |
 | `TradeEquityDrawdown7d` | `equity / max_over_time(equity[7d]) < 0.9` 15 мин | warning | просадка портфеля больше 10% за неделю |
 | `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
 | `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |

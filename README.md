@@ -302,6 +302,11 @@ Si — 400 пп, BR — 30 пп):
 - Журнал сделок `trade_journal.py` (cron `5 19 * * *`) пересобирает
   `/opt/app/scripts/analysis/trade_journal.csv` и `.md`: FIFO-пары,
   сетапы, комиссия и net по тикерам — основа для разбора стратегии.
+- При временном сбое Finam API (503/таймаут) `evening_report.py` и
+  `trade_journal.py` повторяют прогон целиком: до 3 попыток с паузой 60 с
+  (`--attempts`, `--retry-delay`); файлы результатов пишутся только после
+  успеха. Вывод cron пишется в `evening_report.cron.log` и
+  `trade_journal.cron.log` (cron без MTA выбрасывает stdout/stderr).
 - Ответы, полученные через **MCP** (`finam`, `tinvest`), дублируются в Telegram
   с пометкой **`MCP:`** — `python mcp_notify.py "текст"` (или текст из stdin).
 - Пометка нужна, чтобы отличать MCP-данные от расчётов локальными скриптами.

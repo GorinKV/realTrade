@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 import evening_report as er
 from finam_client import FinamClient, num
+from job_retry import run_with_retries
 
 MSK = ZoneInfo("Europe/Moscow")
 UTC = ZoneInfo("UTC")
@@ -251,16 +252,16 @@ def write_markdown(deals: list[dict], positions: list[dict], period: str, path: 
     return text
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Журнал состоявшихся сделок Finam")
-    parser.add_argument("--days", type=int, default=120)
-    parser.add_argument("--telegram", action="store_true", help="прислать сводку в Telegram")
-    args = parser.parse_args(argv)
+def collect(days: int) -> tuple[list[dict], list[dict], datetime, datetime]:
+    """Собрать сделки и открытые позиции с брокера; ни файлы, ни печать не трогает.
 
+    При сбое Finam API бросает FinamError — main повторит вызов целиком,
+    поэтому старые CSV/MD остаются нетронутыми до успешного прогона.
+    """
     client = FinamClient(timeout=30)
     now = datetime.now(MSK)
-    start = (now - timedelta(days=args.days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    trades = aggregate_fills(er.fetch_trades(client, days=args.days))
+    start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    trades = aggregate_fills(er.fetch_trades(client, days=days))
     _, closed = er.match_fifo(trades)
     commissions = fetch_commissions(client, start, now)
     deals = build_deals(closed, commissions, load_strategies())
@@ -278,6 +279,25 @@ def main(argv: list[str] | None = None) -> int:
             "last": num(p.get("current_price")) or 0.0,
             "pnl": num(p.get("unrealized_pnl"), 0.0) or 0.0,
         })
+    return deals, positions, now, start
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Журнал состоявшихся сделок Finam")
+    parser.add_argument("--days", type=int, default=120)
+    parser.add_argument("--telegram", action="store_true", help="прислать сводку в Telegram")
+    parser.add_argument("--attempts", type=int, default=3,
+                        help="сколько раз повторить прогон при сбое Finam API")
+    parser.add_argument("--retry-delay", type=float, default=60.0,
+                        help="пауза между попытками, секунд")
+    args = parser.parse_args(argv)
+
+    deals, positions, now, start = run_with_retries(
+        lambda: collect(args.days),
+        attempts=args.attempts,
+        delay=args.retry_delay,
+        label="trade_journal",
+    )
 
     OUT.mkdir(parents=True, exist_ok=True)
     write_csv(deals, OUT / "trade_journal.csv")

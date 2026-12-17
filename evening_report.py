@@ -26,6 +26,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from finam_client import FinamClient, norm_symbol, num
+from job_retry import run_with_retries
 from pretrade import load_config
 
 OUT = Path("/opt/app/scripts/analysis")
@@ -462,10 +463,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-telegram", action="store_true")
     parser.add_argument("--days", type=int, default=DEFAULT_DAYS, help="глубина истории сделок")
     parser.add_argument("--timeout", type=float, default=25.0)
+    parser.add_argument("--attempts", type=int, default=3,
+                        help="сколько раз повторить отчёт при сбое Finam API")
+    parser.add_argument("--retry-delay", type=float, default=60.0,
+                        help="пауза между попытками, секунд")
     args = parser.parse_args(argv)
 
-    client = FinamClient(timeout=args.timeout)
-    report = build_report(client, days=args.days)
+    report = run_with_retries(
+        lambda: build_report(FinamClient(timeout=args.timeout), days=args.days),
+        attempts=args.attempts,
+        delay=args.retry_delay,
+        label="evening_report",
+    )
     md = render_markdown(report)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "evening_latest.md").write_text(md, encoding="utf-8")
