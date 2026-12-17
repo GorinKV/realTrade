@@ -33,6 +33,10 @@ ANALYSIS_DIR = Path("/opt/app/scripts/analysis")
 # job -> файл, который обновляется при успешном запуске
 JOBS = {
     "evening_report": ANALYSIS_DIR / "evening_latest.md",
+    # три режима отчёта: по файлу на режим — видно, какой именно запуск пропущен
+    "evening_morning": ANALYSIS_DIR / "evening_morning.md",
+    "evening_interim": ANALYSIS_DIR / "evening_interim.md",
+    "evening_full": ANALYSIS_DIR / "evening_full.md",
     "analysis": ANALYSIS_DIR / "analysis_latest.md",
     "trade_journal": JOURNAL_CSV,
     "trailing": BASE / "trailing.log",

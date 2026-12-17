@@ -10,9 +10,13 @@ SELL сначала закрывает лонги, остаток открыва
 SELL/BUY одного объёма в одну секунду без trade_id) отбрасываются: их BUY —
 не покупка в позицию, а возврат займа.
 
-Запуск: python evening_report.py [--no-telegram] [--days 120]
-Расписание: 06:50 (итоги предыдущего дня) и 19:00 (итоги текущего).
-Результат: /opt/app/scripts/analysis/evening_latest.md + Telegram.
+Запуск: python evening_report.py [--no-telegram] [--days 120] [--mode ...]
+Расписание (МСК):
+  06:50 --mode morning  — утренний отчёт, итоги предыдущего дня;
+  18:55 --mode interim  — промежуточный, итоги основной сессии до вечерней;
+  23:55 --mode full     — полный за день, вместе с вечерней сессией.
+Без --mode режим определяется по времени (до 07:00 — утренний, после 22:00 — полный).
+Результат: /opt/app/scripts/analysis/evening_latest.md, evening_<режим>.md + Telegram.
 """
 from __future__ import annotations
 
@@ -266,12 +270,33 @@ def _aggregate_closed(closed: list[dict], day: datetime) -> dict[str, dict]:
     return out
 
 
-def closed_day_for(now: datetime) -> "date":
+# Режимы отчёта: заголовок и иконка для Markdown/Telegram.
+REPORT_MODES = {
+    "morning": ("Утренний отчёт", "☀️"),
+    "interim": ("Промежуточный отчёт", "🌤"),
+    "full": ("Полный отчёт за день", "🌙"),
+}
+
+
+def resolve_mode(mode: str, now: datetime) -> str:
+    """Явный режим из --mode или авто по времени запуска."""
+    if mode in REPORT_MODES:
+        return mode
+    if now.hour < 7:
+        return "morning"
+    if now.hour >= 22:
+        return "full"
+    return "interim"
+
+
+def closed_day_for(now: datetime, mode: str | None = None) -> "date":
     """Утренний прогон (до 07:00) показывает закрытые сделки предыдущего дня."""
-    return (now - timedelta(days=1)).date() if now.hour < 7 else now.date()
+    mode = resolve_mode(mode or "auto", now)
+    return (now - timedelta(days=1)).date() if mode == "morning" else now.date()
 
 
-def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
+def build_report(client: FinamClient, days: int = DEFAULT_DAYS,
+                 mode: str = "auto") -> dict:
     acc = client.account()
     equity = num(acc.get("equity"), 0.0) or 0.0
     cash = client.cash_rub()
@@ -298,7 +323,9 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
             first = min(lot.ts for lot in lots)
             p["days"] = (now.date() - first.date()).days
 
-    closed_day = closed_day_for(now)
+    mode = resolve_mode(mode, now)
+    title, title_icon = REPORT_MODES[mode]
+    closed_day = closed_day_for(now, mode)
     closed_today = _aggregate_closed(
         closed, datetime.combine(closed_day, datetime.min.time(), tzinfo=MSK)
     )
@@ -325,8 +352,9 @@ def build_report(client: FinamClient, days: int = DEFAULT_DAYS) -> dict:
         closed_label = f"Закрытые за {closed_day.strftime('%d.%m')}"
     return {
         "generated_at": now.strftime("%Y-%m-%d %H:%M MSK"),
-        "title": "Утренний отчёт" if now.hour < 7 else "Вечерний отчёт",
-        "title_icon": "☀️" if now.hour < 7 else "🌙",
+        "mode": mode,
+        "title": title,
+        "title_icon": title_icon,
         "closed_label": closed_label,
         "cash": cash,
         "equity": equity,
@@ -463,6 +491,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-telegram", action="store_true")
     parser.add_argument("--days", type=int, default=DEFAULT_DAYS, help="глубина истории сделок")
     parser.add_argument("--timeout", type=float, default=25.0)
+    parser.add_argument("--mode", choices=("auto", *REPORT_MODES), default="auto",
+                        help="какой отчёт: morning/interim/full (по умолчанию по времени)")
     parser.add_argument("--attempts", type=int, default=3,
                         help="сколько раз повторить отчёт при сбое Finam API")
     parser.add_argument("--retry-delay", type=float, default=60.0,
@@ -470,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     report = run_with_retries(
-        lambda: build_report(FinamClient(timeout=args.timeout), days=args.days),
+        lambda: build_report(FinamClient(timeout=args.timeout), days=args.days,
+                             mode=args.mode),
         attempts=args.attempts,
         delay=args.retry_delay,
         label="evening_report",
@@ -478,6 +509,9 @@ def main(argv: list[str] | None = None) -> int:
     md = render_markdown(report)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "evening_latest.md").write_text(md, encoding="utf-8")
+    # отдельный файл на каждый режим: по нему метрика видит, что именно
+    # пропущено — утренний, промежуточный или полный отчёт
+    (OUT / f"evening_{report['mode']}.md").write_text(md, encoding="utf-8")
     print(md)
     if not args.no_telegram:
         ok = telegram_send(render_telegram(report))

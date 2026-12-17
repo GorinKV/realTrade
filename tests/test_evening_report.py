@@ -150,3 +150,37 @@ def test_labels_follow_time_of_day(monkeypatch):
     captured["tg"] = er2.render_telegram(r)
     assert "☀️ <b>Утренний отчёт 2026-12-10</b>" in captured["tg"]
     assert "<b>Закрытые за 09.12 (0)</b>" in captured["tg"]
+
+
+def test_resolve_mode_by_time_and_explicit():
+    """Режим отчёта: явный из --mode или авто по времени запуска (МСК)."""
+    assert er.resolve_mode("auto", datetime(2026, 12, 10, 6, 50, tzinfo=MSK)) == "morning"
+    assert er.resolve_mode("auto", datetime(2026, 12, 10, 18, 55, tzinfo=MSK)) == "interim"
+    assert er.resolve_mode("auto", datetime(2026, 12, 10, 23, 55, tzinfo=MSK)) == "full"
+    # явный режим сильнее времени: ручной прогон днём может быть полным
+    assert er.resolve_mode("full", datetime(2026, 12, 10, 12, 0, tzinfo=MSK)) == "full"
+
+
+def test_titles_per_mode():
+    assert er.REPORT_MODES["morning"][0] == "Утренний отчёт"
+    assert er.REPORT_MODES["interim"][0] == "Промежуточный отчёт"
+    assert er.REPORT_MODES["full"][0] == "Полный отчёт за день"
+    # полный отчёт в 23:55 всё равно про текущий день
+    assert er.closed_day_for(datetime(2026, 12, 10, 23, 55, tzinfo=MSK), "full").isoformat() \
+        == "2026-12-10"
+
+
+def test_main_writes_mode_file(monkeypatch, tmp_path):
+    """Каждый режим пишет свой файл — метрика видит, какой именно отчёт пропущен."""
+    report = {
+        "generated_at": "2026-12-10 23:55 MSK", "mode": "full",
+        "title": "Полный отчёт за день", "title_icon": "🌙",
+        "closed_label": "Закрытые за день", "equity": 1.0, "cash": 1.0,
+        "positions": [], "closed": [], "realized": 0.0, "commission": 0.0,
+        "unrealized": 0.0,
+    }
+    monkeypatch.setattr(er, "OUT", tmp_path)
+    monkeypatch.setattr(er, "build_report", lambda *a, **k: report)
+    assert er.main(["--no-telegram", "--mode", "full"]) == 0
+    assert (tmp_path / "evening_latest.md").exists()
+    assert "Полный отчёт за день" in (tmp_path / "evening_full.md").read_text(encoding="utf-8")
