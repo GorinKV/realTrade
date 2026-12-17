@@ -101,9 +101,10 @@ def _get(url: str, timeout: float = 20.0, retries: int = 3) -> dict:
     raise RuntimeError(f"MOEX ISS недоступен: {last}")
 
 
-def _iss(path: str, **params: str) -> dict:
+def _iss(path: str, timeout: float = 20.0, retries: int = 3, **params: str) -> dict:
     query = {"iss.meta": "off", **params}
-    return _get(f"{ISS}{path}?{urllib.parse.urlencode(query)}")
+    return _get(f"{ISS}{path}?{urllib.parse.urlencode(query)}",
+                timeout=timeout, retries=retries)
 
 
 def _block(doc: dict, name: str) -> list[dict]:
@@ -138,7 +139,8 @@ def fetch_board(board: str = "TQBR") -> list[dict]:
 
 
 def fetch_history(
-    days: int = 14, board: str = "TQBR", tickers: list[str] | None = None
+    days: int = 14, board: str = "TQBR", tickers: list[str] | None = None,
+    timeout: float = 20.0, retries: int = 3,
 ) -> dict[str, list[dict]]:
     """Дневная история по бумагам режима за период.
 
@@ -158,6 +160,7 @@ def fetch_history(
     def one(secid: str) -> tuple[str, list[dict]]:
         doc = _iss(
             f"/history/engines/stock/markets/shares/boards/{board}/securities/{secid}.json",
+            timeout=timeout, retries=retries,
             **{"iss.only": "history", "from": frm.isoformat(), "till": till.isoformat()},
         )
         rows = _block(doc, "history")

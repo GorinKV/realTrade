@@ -6,6 +6,9 @@ import math
 
 import control_positions
 
+# настоящая реализация ATR-кэша: autouse-фикстура _atr подменяет её заглушкой
+_REAL_ATR_MAP = control_positions._atr_pct_map
+
 
 class FakeClient:
     account_id = "TEST"
@@ -66,7 +69,7 @@ class FakeClient:
 @pytest.fixture(autouse=True)
 def _atr(monkeypatch):
     """ATR 4% для тестового тикера: цель TP = вход + 2.5 ATR = +10%."""
-    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {"T": 4.0})
+    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda *a, **k: {"T": 4.0})
     monkeypatch.setattr(control_positions, "load_config", lambda: {})
     # без реального журнала: иначе план по символу из trades_journal.jsonl
     # перебьёт аварийный стоп 0.5%, который проверяют тесты
@@ -219,7 +222,7 @@ def test_take_profit_moves_from_stale_level():
 
 def test_take_profit_skipped_without_atr(monkeypatch):
     """Нет ATR (например, фьючерс) — TP не выставляем, SL не трогаем."""
-    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda: {})
+    monkeypatch.setattr(control_positions, "_atr_pct_map", lambda *a, **k: {})
     client = FakeClient(
         positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
         orders=[_sl_order("T@MISX", 40, 94.5)],
@@ -728,3 +731,90 @@ def test_heartbeat_split_by_mode(monkeypatch, tmp_path):
     assert files["futures"].exists() and files["stocks"].exists()
     assert json.loads(files["futures"].read_text(encoding="utf-8"))["mode"] == "all"
     assert json.loads(files["stocks"].read_text(encoding="utf-8"))["mode"] == "all"
+
+
+# -- ATR: только нужные бумаги, кэш на диске ----------------------------------
+
+def _hist_rows():
+    return [
+        {"HIGH": "110", "LOW": "100", "CLOSE": "105", "VALUE": "1000000"},
+        {"HIGH": "112", "LOW": "102", "CLOSE": "107", "VALUE": "1200000"},
+    ]
+
+
+def test_atr_map_requests_only_given_tickers(monkeypatch, tmp_path):
+    monkeypatch.setattr(control_positions, "_atr_pct_map", _REAL_ATR_MAP)
+    """ATR спрашивается только по бумагам из позиций, а не по всей доске TQBR."""
+    calls: list = []
+
+    def fake_history(days=14, board="TQBR", tickers=None, timeout=20.0, retries=3):
+        calls.append(list(tickers) if tickers else tickers)
+        return {t: _hist_rows() for t in (tickers or [])}
+
+    monkeypatch.setattr(control_positions.screener, "fetch_history", fake_history)
+    monkeypatch.setattr(control_positions, "ATR_CACHE_FILE", tmp_path / "atr_cache.json")
+    monkeypatch.setattr(control_positions, "_ATR_CACHE", None)
+
+    got = control_positions._atr_pct_map(["SBER@MISX", "sber", "GAZP"])
+    assert calls == [["SBER", "GAZP"]]          # дубли и площадка убраны
+    assert set(got) == {"SBER", "GAZP"}
+    assert got["SBER"] > 0
+
+    # второй вызов по тем же бумагам в сеть не идёт
+    control_positions._atr_pct_map(["SBER"])
+    assert len(calls) == 1
+
+
+def test_atr_cache_survives_moex_outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(control_positions, "_atr_pct_map", _REAL_ATR_MAP)
+    """MOEX недоступен, но свежий кэш на диске — ATR всё равно есть."""
+    import json
+    import time
+
+    cache_file = tmp_path / "atr_cache.json"
+    cache_file.write_text(json.dumps({"saved_at": time.time(), "atr": {"SBER": 2.5}}),
+                          encoding="utf-8")
+    monkeypatch.setattr(control_positions, "ATR_CACHE_FILE", cache_file)
+    monkeypatch.setattr(control_positions, "_ATR_CACHE", None)
+    monkeypatch.setattr(control_positions.screener, "fetch_history",
+                        lambda **k: (_ for _ in ()).throw(RuntimeError("MOEX down")))
+
+    assert control_positions.atr_pct_for("SBER@MISX") == 2.5
+    assert control_positions.atr_pct_for("GAZP@MISX") is None
+
+
+def test_atr_cache_expires(monkeypatch, tmp_path):
+    monkeypatch.setattr(control_positions, "_atr_pct_map", _REAL_ATR_MAP)
+    """Старый кэш (больше TTL) игнорируется — ATR пересчитывается заново."""
+    import json
+    import time
+
+    cache_file = tmp_path / "atr_cache.json"
+    cache_file.write_text(json.dumps({"saved_at": time.time() - 24 * 3600,
+                                      "atr": {"SBER": 2.5}}), encoding="utf-8")
+    monkeypatch.setattr(control_positions, "ATR_CACHE_FILE", cache_file)
+    monkeypatch.setattr(control_positions, "_ATR_CACHE", None)
+    called: list = []
+
+    def fake_history(days=14, board="TQBR", tickers=None, timeout=20.0, retries=3):
+        called.append(list(tickers or []))
+        return {t: _hist_rows() for t in (tickers or [])}
+
+    monkeypatch.setattr(control_positions.screener, "fetch_history", fake_history)
+    got = control_positions._atr_pct_map(["SBER"])
+    assert called == [["SBER"]]
+    assert got["SBER"] > 0
+
+
+def test_warm_atr_uses_position_tickers(monkeypatch):
+    """Прогрев кэша берёт тикеры открытых позиций и не трогает закрытые."""
+    seen: list = []
+    monkeypatch.setattr(control_positions, "_atr_pct_map",
+                        lambda tickers=None: seen.append(tickers) or {})
+    client = FakeClient(positions=[
+        _pos("SBER@MISX", 10, 100.0, 100.0, 0.0),
+        _pos("GAZP@MISX", 0, 100.0, 100.0, 0.0),
+        _pos("LKOH@MISX", -2, 100.0, 100.0, 0.0),
+    ])
+    control_positions.warm_atr_for_positions(client)
+    assert seen == [["SBER@MISX", "LKOH@MISX"]]

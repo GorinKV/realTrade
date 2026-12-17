@@ -58,6 +58,15 @@ TRAIL_MIN_IMPROVE_FRAC = 0.0015
 FUTURES_TP_R = futures_rules.TP_R
 FUTURES_BE_R = futures_rules.BE_R
 FUTURES_TP_R_AFTER_BE = futures_rules.TP_R_AFTER_BE
+# ATR% кэшируется на диск: дневные бары меняются раз в сутки, а история MOEX
+# по каждой бумаге — отдельный HTTP-запрос. Без кэша прогон тянул историю по
+# всей доске TQBR (463 бумаги, ~42 с) и при тормозах MOEX мог висеть час,
+# держа общий flock: 17.12 из-за этого минутные фьючерсные запуски не писали
+# heartbeat с 03:05 до 04:20, а плитка «Стопы акций» гасла с 03:25 до 04:35.
+ATR_CACHE_FILE = Path(__file__).with_name("atr_cache.json")
+ATR_CACHE_TTL = 12 * 3600
+ATR_FETCH_TIMEOUT = 10.0
+ATR_FETCH_RETRIES = 2
 _ATR_CACHE: dict[str, float] | None = None
 MOEX_INDEX = "RTSI@MISX"
 MOEX_TIGHTEN_FRACTION = 0.003  # при падении индекса стопы ужесточиваются до этой дистанции
@@ -175,20 +184,59 @@ def _sl_limit_price(c: FinamClient, sym: str, sl_price: float, side: str) -> flo
     return round(cand, 6)
 
 
-def _atr_pct_map() -> dict[str, float]:
-    """ATR% по бумагам из дневной истории MOEX ISS (кэш на процесс)."""
+def _load_atr_cache() -> dict[str, float]:
+    """ATR% с диска, если кэш не старше ATR_CACHE_TTL."""
+    try:
+        data = json.loads(ATR_CACHE_FILE.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("saved_at") or 0) > ATR_CACHE_TTL:
+            return {}
+        return {str(k): float(v) for k, v in (data.get("atr") or {}).items() if v}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_atr_cache(cache: dict[str, float]) -> None:
+    """Атомарно сохранить ATR%, чтобы параллельный прогон не прочитал половину."""
+    tmp = ATR_CACHE_FILE.with_suffix(".tmp")
+    try:
+        tmp.write_text(
+            json.dumps({"saved_at": time.time(), "atr": cache}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(ATR_CACHE_FILE)
+    except OSError:
+        pass
+
+
+def _atr_pct_map(tickers: list[str] | None = None) -> dict[str, float]:
+    """ATR% по бумагам: кэш в памяти и на диске, запрос только по недостающим.
+
+    tickers=None — запросить всю доску (для ручных сценариев); обычный вызов
+    передаёт тикеры открытых позиций, чтобы не тянуть 463 бумаги.
+    """
     global _ATR_CACHE
     if _ATR_CACHE is None:
-        try:
-            hist = screener.fetch_history()
-            _ATR_CACHE = {
-                sec: screener.day_stats(rows)["atr_pct"]
-                for sec, rows in hist.items()
-                if rows and screener.day_stats(rows)["atr_pct"]
-            }
-        except Exception as exc:  # noqa: BLE001
-            print(f"ATR: история MOEX недоступна ({exc}) — TP не переставляем")
-            _ATR_CACHE = {}
+        _ATR_CACHE = _load_atr_cache()
+    wanted = None if tickers is None else list(dict.fromkeys(
+        (t or "").split("@")[0].upper() for t in tickers if t
+    ))
+    missing = wanted if wanted is None else [t for t in wanted if t not in _ATR_CACHE]
+    if wanted is not None and not missing:
+        return _ATR_CACHE
+    try:
+        hist = screener.fetch_history(
+            tickers=missing, timeout=ATR_FETCH_TIMEOUT, retries=ATR_FETCH_RETRIES
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"ATR: история MOEX недоступна ({exc}) — беру кэш, TP не переставляем")
+        return _ATR_CACHE
+    for sec, rows in hist.items():
+        if not rows:
+            continue
+        atr = screener.day_stats(rows)["atr_pct"]
+        if atr:
+            _ATR_CACHE[sec] = atr
+    _save_atr_cache(_ATR_CACHE)
     return _ATR_CACHE
 
 
@@ -197,7 +245,26 @@ def atr_pct_for(symbol: str) -> float | None:
     sec = (symbol or "").split("@")[0].upper()
     if not sec:
         return None
-    return _atr_pct_map().get(sec)
+    return _atr_pct_map([sec]).get(sec)
+
+
+def warm_atr_for_positions(c: FinamClient) -> None:
+    """Заранее загрузить ATR% по бумагам из позиций — одним батчем.
+
+    Тогда place_stops_for_unprotected/place_take_profits читают ATR из кэша,
+    а не делают по запросу на каждую бумагу.
+    """
+    try:
+        positions = c.positions() or []
+    except Exception:  # noqa: BLE001
+        return
+    tickers = [
+        norm_symbol(p.get("symbol") or "")
+        for p in positions
+        if abs(int(num(p.get("quantity")) or 0)) > 0
+    ]
+    if tickers:
+        _atr_pct_map(tickers)
 
 
 def plan_levels_from_journal(symbol: str, journal: Path | None = None) -> dict | None:
@@ -807,6 +874,7 @@ def main(mode: str = "all") -> None:
     if mode in ("all", "futures"):
         skip |= manage_futures(c)
     if mode in ("all", "stocks"):
+        warm_atr_for_positions(c)
         skip |= rearm_limit_stops(c, skip)
         skip |= trail_longs(c, skip)
         skip |= place_stops_for_unprotected(c, skip)

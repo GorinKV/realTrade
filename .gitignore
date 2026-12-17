@@ -11,3 +11,4 @@ tg_bridge_state.json
 control_positions.heartbeat
 control_positions_futures.heartbeat
 control_positions_stocks.heartbeat
+atr_cache.json
