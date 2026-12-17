@@ -77,7 +77,7 @@ def test_trail_shift_br_handles_float_error():
 
 def test_gold_family_gn_in_config():
     """GOLDM-фьючерсы (GNH7/GNZ6) входят в семейство GN."""
-    cfg = {"futures_stops": {"GN": 400}, "futures_trail": {"GN": 100}}
-    assert futures_rules.stop_points(cfg, "GNH7@RTSX") == 400
-    assert futures_rules.stop_points(cfg, "GNZ6@RTSX") == 400
+    cfg = {"futures_stops": {"GN": 150}, "futures_trail": {"GN": 100}}
+    assert futures_rules.stop_points(cfg, "GNH7@RTSX") == 150
+    assert futures_rules.stop_points(cfg, "GNZ6@RTSX") == 150
     assert futures_rules.trail_step(cfg, "GNH7@RTSX") == 100
