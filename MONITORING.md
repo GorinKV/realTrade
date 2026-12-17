@@ -131,7 +131,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `trade_journal_commission_total_rub` | накопленная фактическая комиссия, ₽ |
 | `trade_journal_last_day_net_rub` | net последнего дня в журнале, ₽ |
 
-Журнал обновляется cron-задачей в 19:05 (МСК), поэтому «последний день» — это
+Журнал обновляется cron-задачей в 00:05 (МСК, после полного отчёта за день), поэтому «последний день» — это
 последняя завершённая сессия, а не текущая. Отчёты идут в 06:50, 18:55 и 23:55
 МСК; при сбое Finam API отчёт и журнал повторяются до 3 раз с паузой 60 с
 (`--attempts 3 --retry-delay 60`), а вывод cron пишется в
@@ -163,7 +163,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `TradeMorningReportStale` | возраст `evening_morning` > 26 ч, 30 мин | warning | не отработал cron 06:50 (утренний отчёт); ошибки — в `evening_report.cron.log` |
 | `TradeInterimReportStale` | возраст `evening_interim` > 26 ч, 30 мин | warning | не отработал cron 18:55 (промежуточный, до вечерней сессии) |
 | `TradeFullReportStale` | возраст `evening_full` > 26 ч, 30 мин | warning | не отработал cron 23:55 (полный за день, после вечерней сессии) |
-| `TradeJournalStale` | возраст `trade_journal` > 26 ч, 30 мин | warning | cron 19:05 не отработал; ошибки — в `trade_journal.cron.log` |
+| `TradeJournalStale` | возраст `trade_journal` > 26 ч, 30 мин | warning | cron 00:05 не отработал; ошибки — в `trade_journal.cron.log` |
 | `TradeEquityDrawdown7d` | `equity / max_over_time(equity[7d]) < 0.9` 15 мин | warning | просадка портфеля больше 10% за неделю |
 | `TradeMcpFinamDown` | `trade_mcp_up{target="finam"} == 0` 15 мин | warning | шлюз `ai.finam.ru/mcp` не отвечает: нет данных Финама |
 | `TradeMcpTBankDown` | `trade_mcp_up{target="tbank"} == 0` 15 мин | warning | `tinvest-mcp` не стартует или не отвечает на `initialize` |
