@@ -2,8 +2,9 @@
 """Метрики торгового контура для Пантеона (Prometheus textfile collector).
 
 Пишет /srv/pantheon/metrics/trade.prom, откуда их забирает node_exporter
-(veles-host) и складывает в Симаргла. Запуск по cron каждые 5 минут:
-    */5 * * * * /opt/app/venv/bin/python3 /home/kvg/realTrade/trade_metrics.py
+(veles-host) и складывает в Симаргла. Запуск по cron каждую минуту (flock
+не даёт параллельным прогонам накладываться при медленном Finam API):
+    * * * * * /usr/bin/flock -n /tmp/trade_metrics.lock /opt/app/venv/bin/python3 /home/kvg/realTrade/trade_metrics.py
 
 Ничего не меняет в торговле: только читает счёт Finam, заказы, состояние
 systemd-юнитов и время последнего успешного запуска cron-задач.

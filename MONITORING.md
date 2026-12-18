@@ -7,7 +7,7 @@
 ## Схема
 
 ```
-cron */5  trade_metrics.py ──► /srv/pantheon/metrics/trade.prom
+cron *    trade_metrics.py ──► /srv/pantheon/metrics/trade.prom
                                         │
                           node_exporter (veles-host, textfile)
                                         │  :9101/metrics
@@ -34,7 +34,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `/srv/pantheon/grafana/dashboards/trading.json` | дашборд «Торговля — realTrade», uid `trading-overview` |
 | `/srv/pantheon/alertmanager.yml` | маршрут `service="trading"` → Telegram, остальное → UI |
 | `control_positions_futures.heartbeat`, `control_positions_stocks.heartbeat` | раздельные отметки успешного прогона `control_positions.py`: минутный `--futures-only` и 30-минутный `--stocks-only` (JSON: время, режим `futures`/`stocks`/`all`, счёт, позиции, заявки); ручной запуск без флагов обновляет оба |
-| `crontab -l` (kvg) | `*/5 * * * * … trade_metrics.py`; `* * * * * … control_positions.py --futures-only` и `*/30 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
+| `crontab -l` (kvg) | `* * * * * … flock -n … trade_metrics.py` (раз в минуту для свежего PnL); `* * * * * … control_positions.py --futures-only` и `*/30 … --stocks-only` (общий flock); `20 * * * * … generate_analysis_report.py` |
 
 ## Метрики
 
