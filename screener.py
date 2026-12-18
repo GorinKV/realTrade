@@ -13,12 +13,15 @@
   pos_in_rng  — где цена в дневном диапазоне (0 — low, 1 — high);
   trend       — цена выше/ниже средней за 10 сессий.
 
-Сделочный план (только long, шортов на счёте нет):
-  вход  = пробой дневного максимума + 0.1*ATR (для breakout),
-          либо текущая цена (для pullback / bounce — отскок от плотности);
-  стоп  = вход − 1.2*ATR, но не выше дневного минимума;
-  цель  = вход + 2.5*ATR;
-  размер = риск 0.5% equity / (вход − стоп), кратно лоту и в пределах кэша.
+Сделочный план (long, а также зеркальный short-список «in play short»):
+  long:  вход = пробой дневного максимума +0.1*ATR (breakout) либо текущая
+         цена (pullback / bounce — отскок от плотности);
+         стоп = вход − 1.2*ATR (не выше дневного минимума);
+         цель = вход + 2.5*ATR;
+  short: breakdown — пробой дневного минимума −0.1*ATR; pullback — возврат
+         к SMA на падении; bounce — отбой от плотности асков (сопротивления);
+         стоп = вход + 1.2*ATR (не ниже дневного максимума), цель = вход − 2.5*ATR;
+  размер = риск 0.5% equity / |вход − стоп|, кратно лоту и в пределах кэша.
 
 Комиссия Finam (проверено по брокерскому отчёту): 0,065%/сторона
 (0,035% брокер + 0,03% урегулирование) + ~0,01% биржевой сбор ≈ **0,075%/сторона**,
@@ -258,7 +261,7 @@ def score_candidate(row: dict, stats: dict, elapsed: float, direction: int = 1) 
 
 
 def classify(row: dict, stats: dict, density: bool = False) -> str:
-    """Тип сетапа: breakout / pullback / bounce (отскок от плотности) / breakdown / range."""
+    """Тип сетапа long: breakout / pullback / bounce (отскок от плотности) / breakdown / range."""
     chg = day_change_pct(row)
     pir = pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), _f(row.get("LAST")))
     sma = stats.get("sma") or 0.0
@@ -391,6 +394,127 @@ def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
     }
 
 
+# -- short (зеркальный список «in play short») --------------------------------
+SHORT_ENTRY_FRAC = 0.0005   # вход «bounce short» — на ~0.05% НИЖЕ плотности асков
+SHORT_STOP_FRAC = 0.002     # стоп — на 0.2% ВЫШЕ плотности
+SHORT_MIN_RISK_ATR = 0.3    # но не ближе 0.3 ATR
+
+
+def classify_short(row: dict, stats: dict, density: bool = False) -> str:
+    """Тип сетапа short: breakdown / pullback / bounce (отбой от сопротивления) / range."""
+    chg = day_change_pct(row)
+    pir = pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), _f(row.get("LAST")))
+    sma = stats.get("sma") or 0.0
+    last = _f(row.get("LAST")) or 0.0
+    if pir is None:
+        return "range"
+    if chg < 0 and last <= sma and pir <= 0.3:
+        return "breakdown"
+    if chg < 0 and last <= sma * 1.01:
+        if density:
+            return "bounce"
+        return "pullback"
+    return "range"
+
+
+def size_short_position(entry: float, stop: float, equity: float, risk_pct: float, lotsize: int, cash: float) -> int:
+    """Целые лоты для шорта: риск ≤ risk_pct equity и стоимость ≤ 95% кэша."""
+    risk_per_share = stop - entry
+    if risk_per_share <= 0 or entry <= 0:
+        return 0
+    by_risk = (equity * risk_pct / 100) / risk_per_share
+    by_cash = (cash * 0.95) / (entry * max(lotsize, 1))
+    lots = int(min(by_risk // max(lotsize, 1), by_cash))
+    return max(lots, 0)
+
+
+def _rally_density(row: dict, stats: dict) -> float | None:
+    """Отбой от сопротивления: в стакане плотный аск над ценой.
+
+    Зеркало _pullback_density: день падает (chg < 0), цена в верхней части
+    диапазона (pir >= 0.4) у SMA, и в стакане T-Invest аск-уровень в пределах
+    ±0.2% от цены содержит >= 25% от общего объёма асков.
+    """
+    chg = day_change_pct(row)
+    if chg >= 0:
+        return None
+    last = _f(row.get("LAST")) or 0.0
+    sma = stats.get("sma") or 0.0
+    if last <= 0 or sma <= 0 or last > sma * 1.01:
+        return None
+    pir = pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), last)
+    if pir is None or pir < 0.4:
+        return None
+    ticker = str(row.get("SECID") or "")
+    if not ticker:
+        return None
+    try:
+        from marketdata import orderbook
+
+        ob = orderbook(ticker, depth=10)
+    except Exception:  # noqa: BLE001 - без стакана плотность не подтверждается
+        return None
+    if not ob:
+        return None
+    asks = ob.get("asks") or []
+    if not asks:
+        return None
+    zone = max(0.05, last * DENSITY_ZONE_FRAC)
+    near = [a for a in asks if abs(float(a.get("price") or 0) - last) <= zone]
+    if not near:
+        return None
+    total = sum(float(a.get("quantity") or 0) for a in asks)
+    zone_vol = sum(float(a.get("quantity") or 0) for a in near)
+    if total <= 0 or zone_vol < total * 0.25:
+        return None
+    return min((float(a.get("price") or 0) for a in near if float(a.get("price") or 0) >= last), default=None)
+
+
+def short_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None,
+               setup: str | None = None, density: float | None = None) -> dict:
+    """Зеркальный план шорта: стоп сверху, цель снизу."""
+    cfg = {**DEFAULTS, **(cfg or {})}
+    last = _f(row.get("LAST")) or 0.0
+    high, low = _f(row.get("HIGH")), _f(row.get("LOW"))
+    atr_pct = stats.get("atr_pct") or 0.0
+    atr = last * atr_pct / 100 if last else 0.0
+    lotsize = int(_f(row.get("LOTSIZE"), 1) or 1)
+    setup = setup or classify_short(row, stats)
+
+    if setup == "breakdown" and low:
+        entry = low - 0.1 * atr
+        stop = entry + 1.2 * atr
+    elif setup == "bounce" and density is not None:
+        entry = float(density) * (1.0 - SHORT_ENTRY_FRAC)
+        risk = max(entry * SHORT_STOP_FRAC, SHORT_MIN_RISK_ATR * atr)
+        stop = entry + risk
+    else:
+        entry = last
+        stop = entry + 1.2 * atr
+    if setup != "bounce" and high:
+        stop = max(stop, high + 0.05 * atr)
+    target = entry - 2.5 * atr
+    lots = size_short_position(entry, stop, equity, cfg["risk_pct"], lotsize, cash)
+    move_pct = (entry - target) / entry * 100 if entry else 0.0
+    rr = (entry - target) / (stop - entry) if stop > entry else 0.0
+    return {
+        "setup": setup,
+        "direction": -1,
+        "entry": round(entry, 4),
+        "stop": round(stop, 4),
+        "target": round(target, 4),
+        "rr": round(rr, 2),
+        "move_pct": round(move_pct, 2),
+        "lots": lots,
+        "shares": lots * lotsize,
+        "cost_rub": round(entry * lots * lotsize, 2),
+        "risk_rub": round((stop - entry) * lots * lotsize, 2),
+        "atr_pct": round(atr_pct, 2),
+        "trigger_pct": round((entry / last - 1) * 100, 2) if last else 0.0,
+        "cost_ok": move_pct >= cfg["commission_pct"] * 2 * 1.5,
+    }
+
+
 # -- screening ---------------------------------------------------------------
 def screen(
     *,
@@ -432,6 +556,7 @@ def screen(
     up2 = down2 = 0
     total_turnover = 0.0
     candidates: list[dict] = []
+    short_candidates: list[dict] = []
     weak: list[dict] = []
 
     for row in rows:
@@ -471,6 +596,39 @@ def screen(
         plan = trade_plan(row, stats, equity, cash, cfg, setup=setup, density=density_level)
         if not plan["cost_ok"]:
             continue
+
+        # Зеркальный short-список: только падающие бумаги, стоп сверху, цель снизу.
+        if chg < 0:
+            short_setup = classify_short(row, stats)
+            short_density = None
+            if short_setup == "pullback":
+                short_density = _rally_density(row, stats)
+                if short_density is not None:
+                    short_setup = "bounce"
+            if short_setup != "range":
+                s_plan = short_plan(row, stats, equity, cash, cfg, setup=short_setup, density=short_density)
+                if s_plan["cost_ok"]:
+                    short_candidates.append(
+                        {
+                            "ticker": row["SECID"],
+                            "name": row.get("SHORTNAME") or row["SECID"],
+                            "last": last,
+                            "chg": round(chg, 2),
+                            "turnover": turnover,
+                            "rvol": round(((turnover / elapsed) / stats["avg_turnover"]) if stats["avg_turnover"] else 1.0, 2),
+                            "atr_pct": round(stats["atr_pct"], 2),
+                            "gap": round(((_f(row.get("OPEN"), last) or last) / (_f(row.get("PREVPRICE"), last) or last) - 1) * 100, 2),
+                            "pir": pos_in_range(_f(row.get("LOW")), _f(row.get("HIGH")), last),
+                            "score": score,
+                            "bid": _f(row.get("BID")),
+                            "ask": _f(row.get("OFFER")),
+                            "lotsize": int(_f(row.get("LOTSIZE"), 1) or 1),
+                            "is_fund": is_fund(row),
+                            "direction": -1,
+                            "plan": s_plan,
+                        }
+                    )
+
         if plan["setup"] == "breakdown":
             weak.append(
                 {
@@ -483,6 +641,8 @@ def screen(
                 }
             )
             continue
+        if chg < 0:
+            continue  # падающие бумаги — в short-списке, не в long
         if plan["setup"] == "range" and abs(chg) < 0.5:
             continue
         candidates.append(
@@ -506,6 +666,7 @@ def screen(
         )
 
     candidates.sort(key=lambda c: c["score"], reverse=True)
+    short_candidates.sort(key=lambda c: c["score"], reverse=True)
     weak.sort(key=lambda c: c["score"], reverse=True)
     # Ручные «in play» на неделю: не вытесняются из top по score.
     pins = {p.upper() for p in (pin or set())}
@@ -531,6 +692,7 @@ def screen(
             "breadth": round(advancers / (advancers + decliners) * 100, 1) if advancers + decliners else 0.0,
         },
         "candidates": selected,
+        "short_candidates": short_candidates[: max(1, min(4, top))],
         "pinned": sorted(pins),
         "pin_missing": sorted(pins - found),
         "weak": weak[:5],
@@ -563,6 +725,27 @@ def render_markdown(result: dict) -> str:
     if result.get("pin_missing"):
         lines.append("")
         lines.append("📌 не прошли фильтры и не попали в in play: " + ", ".join(result["pin_missing"]))
+    shorts = result.get("short_candidates") or []
+    if shorts:
+        lines += [
+            "",
+            "### In play short (шорт)",
+            "",
+            "| # | Тикер | Сетап | Цена | Δдень | RVOL | ATR% | Вход | Стоп | Цель | R:R | Лоты |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for i, c in enumerate(shorts, 1):
+            p = c["plan"]
+            lines.append(
+                f"| {i} | {c['ticker']} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
+                f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
+                f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} |"
+            )
+        lines += [
+            "",
+            "Шорт: вход — пробой дневного минимума −0.1 ATR (breakdown), возврат к SMA "
+            "(pullback) или отбой от плотности асков (bounce); стоп +1.2 ATR сверху, цель −2.5 ATR.",
+        ]
     if result.get("weak"):
         lines.append("")
         lines.append(

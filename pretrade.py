@@ -165,6 +165,7 @@ def preflight(
     order_type: str = "ORDER_TYPE_LIMIT",
     cfg: dict | None = None,
     now: datetime | None = None,
+    allow_short: bool = False,
 ) -> Verdict:
     cfg = cfg or load_config()
     now = now or datetime.now(MSK)
@@ -174,6 +175,7 @@ def preflight(
 
     # 1. Инструмент и лот
     lotsize = 1
+    params: dict = {}
     try:
         params = client.asset_params(symbol)
         trade_lot = num(params.get("trade_lot_size")) or 1.0
@@ -244,7 +246,19 @@ def preflight(
             checks.append(Check("кэш", cash >= need, f"нужно {need:,.2f} ₽, есть {cash:,.2f} ₽".replace(",", " ")))
         else:
             have = _position_qty(client, symbol)
-            checks.append(Check("позиция", have >= quantity, f"продаём {quantity} из {have:.0f} шт"))
+            if have >= quantity:
+                checks.append(Check("позиция", True, f"продаём {quantity} из {have:.0f} шт"))
+            elif allow_short:
+                shortable = str((params.get("shortable") or {}).get("value") or "").upper()
+                checks.append(
+                    Check(
+                        "шорт",
+                        shortable in {"", "AVAILABLE"},
+                        f"позиции {have:.0f} шт — шорт {quantity} шт, shortable={shortable or '—'}",
+                    )
+                )
+            else:
+                checks.append(Check("позиция", have >= quantity, f"продаём {quantity} из {have:.0f} шт"))
     except Exception as exc:  # noqa: BLE001
         checks.append(Check("счёт", False, f"не удалось получить счёт: {exc}"))
 
@@ -310,6 +324,7 @@ def preflight_sltp(
     side: str = "SIDE_SELL",
     cfg: dict | None = None,
     now: datetime | None = None,
+    allow_short: bool = False,
 ) -> Verdict:
     """Проверка защитной SL/TP: геометрия, позиция, дубли, спред."""
     cfg = cfg or load_config()
@@ -318,12 +333,28 @@ def preflight_sltp(
     quote = client.quote(symbol)
     last = num(quote.get("last"))
     book = book_summary(client.orderbook(symbol))
+    is_short = allow_short and side.upper() in {"BUY", "SIDE_BUY"}
 
     have = _position_qty(client, symbol)
-    checks.append(Check("позиция", have >= quantity, f"защищаем {quantity} из {have:.0f} шт"))
+    if is_short:
+        checks.append(Check("позиция", abs(min(have, 0.0)) >= quantity,
+                            f"защищаем шорт {quantity} из {abs(min(have, 0.0)):.0f} шт"))
+    else:
+        checks.append(Check("позиция", have >= quantity, f"защищаем {quantity} из {have:.0f} шт"))
 
     if last is None:
         checks.append(Check("котировка", False, "нет последней цены"))
+    elif is_short:
+        if sl_price is not None:
+            dist = (sl_price - last) / last * 100
+            ok = 0.05 <= dist <= 20
+            checks.append(Check("стоп", ok, f"SL {sl_price} = +{dist:.2f}% от last {last} (допустимо 0.05–20%)"))
+        if tp_price is not None:
+            dist = (last - tp_price) / last * 100
+            ok = 0.05 <= dist <= 50
+            checks.append(Check("тейк", ok, f"TP {tp_price} = −{dist:.2f}% от last {last} (допустимо 0.05–50%)"))
+        if sl_price is not None and tp_price is not None:
+            checks.append(Check("геометрия", tp_price < last < sl_price, f"TP {tp_price} < last {last} < SL {sl_price}"))
     else:
         if sl_price is not None:
             dist = (last - sl_price) / last * 100
@@ -345,8 +376,9 @@ def preflight_sltp(
             blocking=False,
         )
     )
-    dup = _has_duplicate(client, symbol, "SIDE_SELL")
-    checks.append(Check("дубли", dup is None, f"уже есть SELL-заявка {dup}" if dup else "нет", blocking=False))
+    prot_side = "SIDE_BUY" if is_short else "SIDE_SELL"
+    dup = _has_duplicate(client, symbol, prot_side)
+    checks.append(Check("дубли", dup is None, f"уже есть {prot_side}-заявка {dup}" if dup else "нет", blocking=False))
     session_ok, session_note = _in_session(now or datetime.now(MSK), cfg)
     checks.append(Check("сессия", session_ok, session_note, blocking=False))
 

@@ -282,3 +282,60 @@ def test_screen_filters_liquidity_and_builds_weak_list():
     assert "DOWN" in weak
     assert result["market"]["advancers"] >= 1
     assert result["market"]["decliners"] >= 1
+
+
+def test_classify_short_breakdown_and_pullback():
+    # Падение, цена у минимума, ниже SMA -> breakdown
+    row = _row(LAST=99.1, LOW=99.0, HIGH=103.0)
+    stats = _stats(sma=102.0)
+    row["LASTTOPREVPRICE"] = -2.0
+    assert screener.classify_short(row, stats) == "breakdown"
+    # Падение, цена у SMA (не у минимума) -> pullback
+    row2 = _row(LAST=100.0, LOW=98.0, HIGH=103.0)
+    row2["LASTTOPREVPRICE"] = -1.0
+    assert screener.classify_short(row2, stats) == "pullback"
+    # Рост — не шорт
+    row3 = _row(LAST=102.9)
+    row3["LASTTOPREVPRICE"] = 2.0
+    assert screener.classify_short(row3, stats) == "range"
+
+
+def test_short_plan_geometry_is_mirror_of_long():
+    row = _row(LAST=99.1, LOW=99.0, HIGH=103.0)
+    row["LASTTOPREVPRICE"] = -3.0
+    stats = _stats(atr_pct=3.0, sma=102.0)
+    plan = screener.short_plan(row, stats, equity=100_000, cash=100_000)
+    assert plan["setup"] == "breakdown"
+    assert plan["direction"] == -1
+    assert plan["stop"] > plan["entry"] > plan["target"]
+    assert plan["rr"] > 1.5
+    assert plan["move_pct"] > 0
+    assert plan["lots"] > 0
+    assert plan["cost_ok"] is True
+
+
+def test_screen_puts_falling_stock_in_short_list_not_long():
+    universe = [
+        _row(SECID="GOOD", LAST=100.0, LASTTOPREVPRICE=2.5, HIGH=101.0, VALTODAY_RUR=500_000_000.0),
+        _row(SECID="DOWN", LAST=99.0, LASTTOPREVPRICE=-3.0, LOW=98.5, HIGH=103.0),
+    ]
+    hist = [
+        {"TRADEDATE": f"2026-11-{d:02d}", "VALUE": 100_000_000, "HIGH": 103, "LOW": 99, "CLOSE": 101}
+        for d in range(10, 22)
+    ]
+    history = {"GOOD": hist, "DOWN": hist}
+    result = screener.screen(
+        equity=100_000,
+        cash=100_000,
+        top=10,
+        now=datetime(2026, 11, 24, 12, 0, tzinfo=MSK),
+        universe=universe,
+        history=history,
+    )
+    long_tickers = [c["ticker"] for c in result["candidates"]]
+    short_tickers = [c["ticker"] for c in result["short_candidates"]]
+    assert "GOOD" in long_tickers
+    assert "DOWN" not in long_tickers
+    assert "DOWN" in short_tickers
+    assert "DOWN" in [w["ticker"] for w in result["weak"]]
+    assert result["short_candidates"][0]["plan"]["direction"] == -1

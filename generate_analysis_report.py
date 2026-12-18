@@ -292,29 +292,52 @@ def render(result: dict, port_lines: list[str], portfolio: dict, trade_text: str
         "",
     ]
     if not result["candidates"]:
-        lines.append("Кандидатов нет: ни одна бумага не проходит фильтры ликвидности/ATR/комиссии.")
-        return "\n".join(lines) + "\n"
-
-    lines += [
-        "| # | Тикер | Сетап | Цена | Δдень | RVOL | ATR% | Вход | Стоп | Цель | R:R | Лоты | Спред | Поток T |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for i, c in enumerate(result["candidates"], 1):
-        p = c["plan"]
-        spread = f"{c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else "—"
-        flow = c.get("flow")
-        flow_txt = f"{flow['bias']:+.0f} ({flow['note']})" if flow else "—"
-        lines.append(
-            f"| {i} | {c['ticker']}{' 📌' if c.get('pinned') else ''} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
-            f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
-            f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} | {spread} | {flow_txt} |"
-        )
-    if result.get("pin_missing"):
-        lines.append("")
-        lines.append("📌 не прошли фильтры: " + ", ".join(result["pin_missing"]))
+        lines.append("Кандидатов (long) нет: ни одна бумага не проходит фильтры ликвидности/ATR/комиссии.")
+    else:
+        lines += [
+            "| # | Тикер | Сетап | Цена | Δдень | RVOL | ATR% | Вход | Стоп | Цель | R:R | Лоты | Спред | Поток T |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for i, c in enumerate(result["candidates"], 1):
+            p = c["plan"]
+            spread = f"{c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else "—"
+            flow = c.get("flow")
+            flow_txt = f"{flow['bias']:+.0f} ({flow['note']})" if flow else "—"
+            lines.append(
+                f"| {i} | {c['ticker']}{' 📌' if c.get('pinned') else ''} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
+                f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
+                f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} | {spread} | {flow_txt} |"
+            )
+        if result.get("pin_missing"):
+            lines.append("")
+            lines.append("📌 не прошли фильтры: " + ", ".join(result["pin_missing"]))
+    shorts = result.get("short_candidates") or []
+    if shorts:
+        lines += [
+            "",
+            "### In play short (шорт)",
+            "",
+            "| # | Тикер | Сетап | Цена | Δдень | RVOL | ATR% | Вход | Стоп | Цель | R:R | Лоты | Спред | Поток T |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for i, c in enumerate(shorts, 1):
+            p = c["plan"]
+            spread = f"{c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else "—"
+            flow = c.get("flow")
+            flow_txt = f"{flow['bias']:+.0f} ({flow['note']})" if flow else "—"
+            lines.append(
+                f"| {i} | {c['ticker']} | {p['setup']} | {c['last']:.4g} | {c['chg']:+.2f}% | "
+                f"{c['rvol']:.1f}× | {c['atr_pct']:.1f} | {p['entry']:.4g} | {p['stop']:.4g} | "
+                f"{p['target']:.4g} | {p['rr']:.1f} | {p['lots']} | {spread} | {flow_txt} |"
+            )
+        lines += [
+            "",
+            "Шорт: вход — пробой дневного минимума −0.1 ATR (breakdown), возврат к SMA "
+            "(pullback) или отбой от плотности асков (bounce); стоп +1.2 ATR сверху, цель −2.5 ATR.",
+        ]
     lines += [
         "",
-        "Вход: пробой дневного максимума +0.1 ATR (breakout) либо текущая цена (pullback / bounce — отскок от плотности). "
+        "Вход (long): пробой дневного максимума +0.1 ATR (breakout) либо текущая цена (pullback / bounce — отскок от плотности). "
         "Стоп 1.2 ATR, цель 2.5 ATR. Риск 0.5% equity; лоты посчитаны от equity и кэша Finam.",
         "Данные: MOEX ISS (весь рынок) + T-Invest (стакан/лента). Исполнение и проверка перед сделкой: Финам.",
     ]
@@ -334,21 +357,34 @@ def render_telegram(result: dict, port_lines: list[str], portfolio: dict, trade_
         "",
     ]
     if not result["candidates"]:
-        parts.append("Кандидатов нет — фильтры ликвидности/ATR не пройдены.")
-        return "\n".join(parts)
-
-    parts.append("<b>В игре (long):</b>")
-    for i, c in enumerate(result["candidates"], 1):
-        p = c["plan"]
-        spread = f", спред {c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else ""
-        flow = c.get("flow")
-        flow_txt = f", поток {flow['bias']:+.0f}" if flow else ""
-        parts.append(
-            f"{i}. <b>{c['ticker']}</b>{' 📌' if c.get('pinned') else ''} {c['last']:.4g} ({c['chg']:+.2f}%), "
-            f"RVOL {c['rvol']:.1f}×, ATR {c['atr_pct']:.1f}%{spread}{flow_txt}\n"
-            f"   вход {p['entry']:.4g} / стоп {p['stop']:.4g} / цель {p['target']:.4g} "
-            f"(R:R {p['rr']:.1f}, {p['lots']} лот)"
-        )
+        parts.append("Кандидатов (long) нет — фильтры ликвидности/ATR не пройдены.")
+    else:
+        parts.append("<b>В игре (long):</b>")
+        for i, c in enumerate(result["candidates"], 1):
+            p = c["plan"]
+            spread = f", спред {c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else ""
+            flow = c.get("flow")
+            flow_txt = f", поток {flow['bias']:+.0f}" if flow else ""
+            parts.append(
+                f"{i}. <b>{c['ticker']}</b>{' 📌' if c.get('pinned') else ''} {c['last']:.4g} ({c['chg']:+.2f}%), "
+                f"RVOL {c['rvol']:.1f}×, ATR {c['atr_pct']:.1f}%{spread}{flow_txt}\n"
+                f"   вход {p['entry']:.4g} / стоп {p['stop']:.4g} / цель {p['target']:.4g} "
+                f"(R:R {p['rr']:.1f}, {p['lots']} лот)"
+            )
+    shorts = result.get("short_candidates") or []
+    if shorts:
+        parts += ["", "<b>В игре (short):</b>"]
+        for i, c in enumerate(shorts, 1):
+            p = c["plan"]
+            spread = f", спред {c['spread_pct']:.2f}%" if c.get("spread_pct") is not None else ""
+            flow = c.get("flow")
+            flow_txt = f", поток {flow['bias']:+.0f}" if flow else ""
+            parts.append(
+                f"{i}. <b>{c['ticker']}</b> {c['last']:.4g} ({c['chg']:+.2f}%), "
+                f"RVOL {c['rvol']:.1f}×, ATR {c['atr_pct']:.1f}%{spread}{flow_txt}\n"
+                f"   {p['setup']}: вход {p['entry']:.4g} / стоп {p['stop']:.4g} / цель {p['target']:.4g} "
+                f"(R:R {p['rr']:.1f}, {p['lots']} лот)"
+            )
     parts += ["", "<i>Риск 0.5% equity; комиссия 0,075%/сторона учтена.</i>"]
     return "\n".join(parts)
 
@@ -372,6 +408,8 @@ def main() -> int:
     )
     result["candidates"] = enrich_with_finam(client, result["candidates"])
     result["candidates"].sort(key=lambda c: c["score"], reverse=True)
+    result["short_candidates"] = enrich_with_finam(client, result.get("short_candidates") or [])
+    result["short_candidates"].sort(key=lambda c: c["score"], reverse=True)
     # Пин не должен выпасть при финальном срезе top: держим его отдельно.
     head = result["candidates"][: args.top]
     head_tickers = {c["ticker"] for c in head}
@@ -391,6 +429,13 @@ def main() -> int:
             trade_text = autotrade.render(trade_result)
         except Exception as exc:  # noqa: BLE001 - торговля не должна ломать анализ
             trade_text = f"Автоторговля: пропуск — не удалось получить состояние счёта/заявок ({exc})"
+        if autotrade.autotrade_cfg().get("allow_short"):
+            try:
+                short_result = autotrade.maybe_short(client, result["short_candidates"])
+                short_text = autotrade.render(short_result)
+                trade_text = f"{trade_text}\n{short_text}" if trade_text else short_text
+            except Exception as exc:  # noqa: BLE001
+                trade_text = (trade_text or "") + f"\nАвтошорт: пропуск — ошибка ({exc})"
         print(trade_text)
 
     report = render(result, port_lines, portfolio, trade_text)

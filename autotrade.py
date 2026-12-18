@@ -57,6 +57,9 @@ AUTOTRADE_DEFAULTS: dict = {
     # cron-у: между филом и cron позиция остаётся без стопа.
     "fill_wait_timeout_s": 60.0,
     "fill_wait_poll_s": 3.0,
+    # Шорт по акциям (зеркальный «in play short»). По умолчанию выключен:
+    # шорт требует маржинальной бумаги и займа у брокера.
+    "allow_short": False,
 }
 
 
@@ -242,6 +245,22 @@ def risk_lots(
     if not stop or price <= 0 or lotsize <= 0 or equity <= 0 or stop >= price:
         return None
     risk_per_lot = (price - stop) * lotsize
+    if risk_per_lot <= 0:
+        return None
+    return max(int(equity * risk_pct / 100.0 // risk_per_lot), 0)
+
+
+def risk_lots_short(
+    equity: float,
+    price: float,
+    stop: float | None,
+    lotsize: int,
+    risk_pct: float,
+) -> int | None:
+    """Лоты для шорта из правила риска: убыток до стопа сверху ≤ risk_pct % equity."""
+    if not stop or price <= 0 or lotsize <= 0 or equity <= 0 or stop <= price:
+        return None
+    risk_per_lot = (stop - price) * lotsize
     if risk_per_lot <= 0:
         return None
     return max(int(equity * risk_pct / 100.0 // risk_per_lot), 0)
@@ -562,6 +581,180 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
     return result
 
 
+def _bid_price(client: FinamClient, symbol: str, fallback: float) -> float:
+    """Цена продажи в шорт — лучший бид стакана."""
+    try:
+        book = book_summary(client.orderbook(symbol))
+        if book.get("best_bid"):
+            return float(book["best_bid"])
+    except Exception:  # noqa: BLE001
+        pass
+    return fallback
+
+
+def execute_short(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = None) -> dict:
+    """Открыть шорт: продажа по лучшему биду, стоп сверху, цель снизу; затем SL/TP (side BUY)."""
+    lotsize = int(cand.get("lotsize") or 1)
+    symbol = norm_symbol(cand["ticker"])
+    plan = cand.get("plan") or {}
+    price = _bid_price(client, symbol, float(cand.get("last") or 0.0))
+
+    # Не шортим бумагу, которая уже есть в портфеле (лонг или шорт).
+    for p in client.positions():
+        if p.get("symbol") == symbol and abs(num(p.get("quantity"), 0.0) or 0.0) > 0:
+            result = {"status": "skipped", "reason": f"по {symbol} уже есть позиция — шорт не открываем"}
+            _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_skipped", **result})
+            return result
+
+    account = client.account()
+    equity = num(account.get("equity"), 0.0) or 0.0
+    cash = client.cash_rub()
+    trades_cfg = load_config()
+    size_pct = size_pct_for(cand, cfg)
+    deposit_lots = size_lots(
+        equity,
+        price,
+        lotsize,
+        size_pct,
+        cash,
+        float(trades_cfg.get("max_order_value_rub", 1e12)),
+    )
+    risk_pct = float(cfg.get("risk_pct_of_equity", 0.5))
+    plan_lots = risk_lots_short(equity, price, plan.get("stop"), lotsize, risk_pct)
+    lots = deposit_lots if plan_lots is None else min(deposit_lots, plan_lots)
+    if lots <= 0:
+        if plan_lots == 0:
+            reason = (
+                f"риск {risk_pct}% equity ({equity * risk_pct / 100:.0f} ₽) не покрывает "
+                f"и один лот {symbol}: стоп плана {plan.get('stop')} при цене {price} "
+                f"(ATR {plan.get('atr_pct')}%)"
+            )
+        else:
+            reason = (
+                f"{size_pct}% депозита ({equity * size_pct / 100:.0f} ₽) "
+                f"не хватает на лот {symbol} по {price}"
+            )
+        result = {"status": "skipped", "reason": reason, "direction": -1}
+        _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_skipped", **result})
+        return result
+
+    quantity = lots * lotsize
+    value = quantity * price
+    load_after, _ = deposit_load_pct(account, futures_initial_margin(client, account))
+    if load_after + value / equity * 100 >= float(cfg["max_deposit_load_pct"]):
+        result = {"status": "skipped", "reason": f"после сделки нагрузка превысит {cfg['max_deposit_load_pct']}%", "direction": -1}
+        _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_skipped", **result})
+        return result
+
+    verdict = preflight(
+        client,
+        symbol,
+        "SELL",
+        quantity,
+        round(price, 4),
+        order_type="ORDER_TYPE_LIMIT",
+        now=now,
+        allow_short=True,
+    )
+    if not verdict.ok:
+        result = {"status": "blocked", "reason": [c.detail for c in verdict.failures], "card": verdict.card, "direction": -1}
+        _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_blocked", **result})
+        return result
+
+    order = client.place_order(
+        symbol, "SELL", quantity, limit_price=round(price, 4), comment="autotrade short"
+    )
+    status = order.get("status", "")
+    filled = (num(order.get("executed_quantity"), 0.0) or 0.0) >= quantity or status == "ORDER_STATUS_FILLED"
+    result: dict = {
+        "status": "placed",
+        "direction": -1,
+        "symbol": symbol,
+        "quantity": quantity,
+        "lots": lots,
+        "deposit_lots": deposit_lots,
+        "plan_lots": plan_lots,
+        "size_pct": size_pct,
+        "limit_price": round(price, 4),
+        "order_id": order.get("order_id"),
+        "order_status": status,
+        "filled": filled,
+        "score": cand.get("score"),
+        "rank": cand.get("_rank"),
+        "plan": plan,
+        "flow": cand.get("flow"),
+    }
+
+    if not filled and order.get("order_id"):
+        fill = wait_for_fill(
+            client,
+            str(order["order_id"]),
+            quantity,
+            timeout_s=float(cfg.get("fill_wait_timeout_s", 60.0)),
+            poll_s=float(cfg.get("fill_wait_poll_s", 3.0)),
+        )
+        filled = bool(fill.get("filled"))
+        result["fill_wait"] = fill
+        result["filled"] = filled
+        if fill.get("order_status"):
+            result["order_status"] = fill["order_status"]
+
+    if filled and cfg.get("with_protection", True):
+        sl, tp = plan.get("stop"), plan.get("target")
+        try:
+            tick = futures_rules.tick_size(client.asset(symbol))
+        except Exception:  # noqa: BLE001
+            tick = 0.0
+        if tick > 0:
+            sl = futures_rules.align(sl, tick) if sl else sl
+            tp = futures_rules.align(tp, tick) if tp else tp
+        if sl and tp:
+            sl_limit = futures_rules.align(sl * (1.0 + SL_LIMIT_SLIPPAGE_FRAC), tick) if tick > 0 else sl * (1.0 + SL_LIMIT_SLIPPAGE_FRAC)
+            sverdict = preflight_sltp(
+                client, symbol, quantity, sl_price=sl, tp_price=tp, side="BUY", now=now, allow_short=True
+            )
+            if sverdict.ok:
+                try:
+                    sltp = client.place_sltp(
+                        symbol, "BUY", quantity, sl_price=sl, tp_price=tp,
+                        sl_limit_price=sl_limit, comment="autotrade short",
+                    )
+                    result["sltp"] = {"order_id": sltp.get("order_id"), "status": sltp.get("status"),
+                                      "sl": sl, "tp": tp, "limit": sl_limit}
+                except Exception as exc:  # noqa: BLE001
+                    result["sltp"] = {"error": f"{type(exc).__name__}: {exc}", "sl": sl, "tp": tp}
+            else:
+                result["sltp"] = {"error": [c.detail for c in sverdict.failures], "sl": sl, "tp": tp}
+        else:
+            result["sltp"] = {"error": "в плане нет стопа/цели"}
+    elif not filled:
+        result["sltp"] = {"error": "заявка не исполнена — защиту выставить после фила"}
+
+    _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short", **result})
+    return result
+
+
+def maybe_short(client: FinamClient, short_candidates: list[dict], cfg: dict | None = None,
+                now: datetime | None = None) -> dict:
+    """Одна шорт-сделка по тому же правилу сделок/нагрузки (если allow_short)."""
+    cfg = autotrade_cfg(cfg)
+    if not cfg.get("allow_short"):
+        return {"traded": False, "short": True, "reason": "автошорт выключен (allow_short=false)"}
+    state = check_rule(client, cfg, now)
+    if not state["allowed"]:
+        return {"traded": False, "short": True, "state": state}
+    orders = client.orders()
+    traded_today = today_traded_symbols(orders, now)
+    fresh = [c for c in short_candidates if norm_symbol(c["ticker"]) not in traded_today]
+    best = pick_best(fresh, cfg)
+    if best is None:
+        return {"traded": False, "short": True, "state": state,
+                "reason": "нет шорт-кандидатов, проходящих критерии надёжности"}
+    result = execute_short(client, best, cfg, now)
+    return {"traded": result.get("status") == "placed", "short": True, "state": state,
+            "pick": best.get("ticker"), "result": result}
+
+
 def maybe_trade(client: FinamClient, candidates: list[dict], cfg: dict | None = None, now: datetime | None = None) -> dict:
     """Проверить правило и, если можно, совершить одну сделку.
 
@@ -607,8 +800,10 @@ def maybe_trade(client: FinamClient, candidates: list[dict], cfg: dict | None = 
 
 def render(result: dict) -> str:
     state = result.get("state") or {}
+    head = "Автошорт (шорт)" if result.get("short") else "Автоторговля"
+    reason = state.get("reason") or result.get("reason") or ""
     lines = [
-        f"Автоторговля: {'сделка' if result.get('traded') else 'пропуск'} — {state.get('reason', '')}",
+        f"{head}: {'сделка' if result.get('traded') else 'пропуск'} — {reason}",
         f"  сделок сегодня: {state.get('trades_today')}, нагрузка: {state.get('load_pct')}%",
     ]
     if result.get("pick"):
