@@ -439,13 +439,53 @@ def test_futures_long_initial_sl_and_tp(monkeypatch):
 
 
 def test_futures_long_breakeven_and_tp_extension(monkeypatch):
-    """Прибыль 400 пп: SL в безубыток, TP сдвигается на 0.5R — с 1.5R до 2R."""
+    """Прибыль 401 пп (строго > 1R 400): SL в безубыток, TP — 2R."""
     monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
-    client = FakeClient(positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82939.0, 400.0)])
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82940.0, 401.0)])
     control_positions.manage_futures(client)
     p = client.placed[0]
     assert p["sl"] == 82539.0
     assert p["tp"] == 83339.0
+
+
+def test_futures_breakeven_requires_profit_above_1r(monkeypatch):
+    """Ровно 1R (400 пп) — ещё не сдвиг: первый сдвиг строго сверх стопа."""
+    monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
+    client = FakeClient(
+        positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82939.0, 400.0)],
+        orders=[_sl_order("SIZ6@RTSX", 1, 82139.0, tp=83139.0)],
+    )
+    assert control_positions.manage_futures(client) == set()
+    assert client.placed == [] and client.canceled == []
+    # прибыль 401 пп (строго > 1R) — сдвиг в безубыток, TP 2R
+    client2 = FakeClient(
+        positions=[_pos("SIZ6@RTSX", 1, 82539.0, 82940.0, 401.0)],
+        orders=[_sl_order("SIZ6@RTSX", 1, 82139.0, tp=83139.0)],
+    )
+    assert control_positions.manage_futures(client2) == {"SIZ6@RTSX"}
+    p = client2.placed[0]
+    assert p["sl"] == 82539.0 and p["tp"] == 83339.0
+
+
+def test_futures_gold_breakeven_at_151_points(monkeypatch):
+    """GOLDM: стоп 150 пп (15.0). Первый сдвиг в безубыток — при 151 пп (15.1)."""
+    cfg = {"futures_stops": {"GN": 150}, "futures_trail": {"GN": 101}}
+    monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
+    monkeypatch.setattr(control_positions, "_tick_size", lambda c, s: 0.1)
+    initial = [_sl_order("GNH7@RTSX", 1, 3771.6, side="SIDE_BUY", tp=3734.1)]
+    # прибыль 150 пп (цена 3741.6) — ещё рано, защита не меняется
+    client = FakeClient(positions=[_pos("GNH7@RTSX", -1, 3756.6, 3741.6, 150.0)],
+                        orders=initial)
+    assert control_positions.manage_futures(client) == set()
+    assert client.placed == [] and client.canceled == []
+    # прибыль 151 пп (цена 3741.5) — стоп в безубыток, TP 2R
+    client2 = FakeClient(positions=[_pos("GNH7@RTSX", -1, 3756.6, 3741.5, 151.0)],
+                         orders=initial)
+    assert control_positions.manage_futures(client2) == {"GNH7@RTSX"}
+    p = client2.placed[0]
+    assert p["sl"] == 3756.6
+    assert p["tp"] == 3726.6
+    assert "прибыль 151 пп > 150" in p["comment"]
 
 
 def test_futures_short_initial_sl_and_tp(monkeypatch):
@@ -461,7 +501,7 @@ def test_futures_short_initial_sl_and_tp(monkeypatch):
 
 def test_futures_short_breakeven_and_tp_extension(monkeypatch):
     monkeypatch.setattr(control_positions, "load_config", lambda: _fut_cfg())
-    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82139.0, 400.0)])
+    client = FakeClient(positions=[_pos("SIZ6@RTSX", -1, 82539.0, 82138.0, 401.0)])
     control_positions.manage_futures(client)
     p = client.placed[0]
     assert p["sl"] == 82539.0
@@ -598,15 +638,15 @@ def test_futures_breakeven_is_sticky_after_pullback(monkeypatch):
 
 
 def test_futures_comment_prints_ticks_not_price(monkeypatch):
-    """В комментарии прибыль в пунктах контракта: 0.30 цены BR = 30 пп."""
+    """В комментарии прибыль в пунктах контракта: 0.31 цены BR = 31 пп (> 30)."""
     cfg = {"futures_stops": {"BR": 30}}
     monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
-    client = FakeClient(positions=[_pos("BRF7@RTSX", -1, 84.46, 84.16, 30.0)])
+    client = FakeClient(positions=[_pos("BRF7@RTSX", -1, 84.46, 84.15, 31.0)])
     control_positions.manage_futures(client)
     p = client.placed[0]
     assert p["sl"] == 84.46
     assert p["tp"] == 83.86
-    assert "прибыль 30 пп ≥ 30" in p["comment"]
+    assert "прибыль 31 пп > 30" in p["comment"]
 
 
 # -- режимы запуска: фьючерсы раз в минуту, акции раз в 10 минут -------------

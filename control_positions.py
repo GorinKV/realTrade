@@ -401,7 +401,8 @@ def manage_futures(c: FinamClient) -> set[str]:
     """Фьючерсы: SL/TP в пунктах, безубыток и сдвиг TP по правилу владельца.
 
     - SL = вход ∓ N пунктов, TP = вход ± 1.5N;
-    - прибыль достигла N пунктов: SL = вход (безубыток), TP = вход ± 2N
+    - прибыль строго больше N пунктов (первый тик сверх 1R: GN 15.1 = 151 пп):
+      SL = вход (безубыток), TP = вход ± 2N
       (сдвиг на половину переноса стопа — 0.5N).
     """
     cfg = load_config()
@@ -436,7 +437,9 @@ def manage_futures(c: FinamClient) -> set[str]:
                   else max((o["sl"] for o in orders if o["sl"] > 0), default=0.0))
         cur_tp = (min((o["tp"] for o in orders if o["tp"] > 0), default=0.0) if short
                   else max((o["tp"] for o in orders if o["tp"] > 0), default=0.0))
-        be = profit >= be_at - 1e-9
+        # Первый сдвиг стопа — строго сверх 1R: при прибыли БОЛЬШЕ размера
+        # стопа (GOLDM: 15.1 = 151 пп при стопе 15.0 = 150 пп).
+        be = profit > be_at + 1e-9
         if not be and covered_sl == volume and cur_sl:
             # Безубыток не откатывается: цена вернулась к входу, но стоп уже
             # стоит на нём (или лучше) — значит 1R был пройден ранее. Без этого
@@ -463,8 +466,8 @@ def manage_futures(c: FinamClient) -> set[str]:
         if shift > 0:
             comment = (f"фьючерс: трейлинг {shift / step:.0f}×{step_pts:g} пп "
                        f"(прибыль {profit_ticks:.0f} пп) — SL {sl_target:g}, TP 2R")
-        elif be and profit >= be_at - 1e-9:
-            comment = (f"фьючерс: прибыль {profit_ticks:.0f} пп ≥ {points:g} — "
+        elif be and profit > be_at + 1e-9:
+            comment = (f"фьючерс: прибыль {profit_ticks:.0f} пп > {points:g} — "
                        f"SL в безубыток, TP 2R")
         elif be:
             comment = "фьючерс: SL уже в безубытке — TP 2R"
