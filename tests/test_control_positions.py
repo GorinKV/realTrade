@@ -276,6 +276,33 @@ def test_trail_tightens_stop_when_moex_index_falls():
     assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.003)
 
 
+def test_trail_classic_does_not_freeze_at_breakeven_when_moex_index_falls():
+    """Классический трейлинг (1-3%) продолжает тянуть стоп при падении индекса.
+
+    Раньше market_tighten возвращал target_sl = entry, то есть не давал
+    подтянуть стоп выше безубытка (ALRS, CBOM 18.12).
+    """
+    # лонг: вход 100, цена 102 (+2%) -> SL 101, а не 100
+    client = FakeClient(
+        positions=[_pos("T@MISX", 4, 100.0, 102.0, 8.0)],
+        index_last=895.0,
+        index_open=895.6,
+    )
+    control_positions.trail_longs(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["sl"] == 101.0
+    # шорт: вход 100, цена 98 (+2.04%) -> SL 98.9592 (вниз), а не 100
+    client = FakeClient(
+        positions=[_pos("T@MISX", -4, 100.0, 98.0, 8.0)],
+        index_last=895.0,
+        index_open=895.6,
+    )
+    control_positions.trail_longs(client)
+    assert len(client.placed) == 1
+    assert client.placed[0]["side"] == "SIDE_BUY"
+    assert client.placed[0]["sl"] == 98.9592
+
+
 def test_trail_not_tightened_when_moex_index_rises():
     """Если индекс МосБиржи растёт — стоп по обычной агрессивной дистанции."""
     client = FakeClient(

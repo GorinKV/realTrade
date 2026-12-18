@@ -586,13 +586,14 @@ def trail_longs(c: FinamClient, skip: set[str] | None = None) -> set[str]:
                 dist = min(dist, MOEX_TIGHTEN_FRACTION)  # индекс падает -> стоп поменьше (построже)
             target_sl = last * (1.0 + dist) if short else last * (1.0 - dist)
         else:
-            # Классический трейлинг: стоп = вход ± (прибыль - 1)% -> в безубыток при >1%
-            if market_tighten:
-                target_sl = entry  # индекс падает -> стоп строже: ужесточить до безубытка
-            elif short:
-                target_sl = entry * (1.0 - max(0.0, profit_pct - 1.0) / 100.0)
+            # Классический трейлинг: стоп = вход ± (прибыль - 1)% -> в безубыток при >1%.
+            # При падении индекса не откатываем стоп к входу: это ослабляло уже
+            # подтянутую защиту и полностью останавливало трейлинг (ALRS/CBOM 18.12).
+            trail_pct = max(0.0, profit_pct - 1.0) / 100.0
+            if short:
+                target_sl = entry * (1.0 - trail_pct)
             else:
-                target_sl = entry * (1.0 + max(0.0, profit_pct - 1.0) / 100.0)
+                target_sl = entry * (1.0 + trail_pct)
         target_sl = round(target_sl, 4)
         if short:
             target_sl = max(target_sl, last + 0.001)  # SL шорта должен быть выше цены
