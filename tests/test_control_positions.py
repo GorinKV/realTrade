@@ -831,7 +831,7 @@ def test_futures_limit_price_uses_smaller_slippage(monkeypatch):
 
 def test_futures_gold_family_is_managed_by_points(monkeypatch):
     """GOLDM (GN): 150 пп = 15.0 в цене при шаге 0.1; шорт GNH7 получает SL/TP."""
-    cfg = {"futures_stops": {"GN": 150}, "futures_trail": {"GN": 100}}
+    cfg = {"futures_stops": {"GN": 150}, "futures_trail": {"GN": 101}}
     monkeypatch.setattr(control_positions, "load_config", lambda: cfg)
     monkeypatch.setattr(control_positions, "_tick_size", lambda c, s: 0.1)
     client = FakeClient(positions=[_pos("GNH7@RTSX", -3, 3766.6, 3788.6, -551.73)])
