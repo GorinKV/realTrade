@@ -60,12 +60,27 @@ AUTOTRADE_DEFAULTS: dict = {
     # Шорт по акциям (зеркальный «in play short»). По умолчанию выключен:
     # шорт требует маржинальной бумаги и займа у брокера.
     "allow_short": False,
+    # 23.12.2026 по отчёту об убытках:
+    #  * pullback/bounce отключены (WR 12–14% и 20%);
+    #  * ход до цели в рублях ≥ cost_multiplier × (комиссия туда-обратно + спред);
+    #  * мелкие позиции < min_position_value_rub ₽ не берём (2000 ₽ ≈ 7% equity
+    #    при текущем депозите; порог 8–10 тыс. ₽ заблокировал бы все входы).
+    "disabled_setups": ["pullback", "bounce"],
+    "cost_multiplier": 4.0,
+    "min_position_value_rub": 2000.0,
+    "commission_pct": 0.075,
 }
 
 
 def autotrade_cfg(cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
-    return {**AUTOTRADE_DEFAULTS, **(cfg.get("autotrade") or {})}
+    user = cfg.get("autotrade") or {}
+    out = {**AUTOTRADE_DEFAULTS, **user}
+    # Комиссия — из общего trade_config (или из блока autotrade, если задана там).
+    out["commission_pct"] = float(
+        user.get("commission_pct", cfg.get("commission_pct", AUTOTRADE_DEFAULTS["commission_pct"]))
+    )
+    return out
 
 
 def _today(now: datetime | None = None) -> str:
@@ -304,9 +319,15 @@ def pick_best(candidates: list[dict], cfg: dict) -> dict | None:
     """Самая надёжная и прибыльная: score + поток + спред + ожидаемый ход."""
     best: dict | None = None
     best_rank = float("-inf")
+    disabled = {str(x).lower() for x in (cfg.get("disabled_setups") or [])}
+    commission_pct = float(cfg.get("commission_pct", 0.075))
+    cost_multiplier = float(cfg.get("cost_multiplier", 4.0))
+    min_value = float(cfg.get("min_position_value_rub", 0.0) or 0.0)
     for cand in candidates:
         plan = cand.get("plan") or {}
         flow = cand.get("flow")
+        if str(plan.get("setup") or "").lower() in disabled:
+            continue
         if float(cand.get("score", 0)) < cfg["min_score"]:
             continue
         if cfg["require_flow_not_against"] and flow and flow.get("against"):
@@ -314,10 +335,19 @@ def pick_best(candidates: list[dict], cfg: dict) -> dict | None:
         spread = cand.get("spread_pct")
         if spread is None or spread > cfg["max_spread_pct"]:
             continue
-        if float(plan.get("move_pct", 0)) < cfg["min_move_pct"]:
+        move_pct = float(plan.get("move_pct", 0))
+        if move_pct < cfg["min_move_pct"]:
             continue
         if not plan.get("cost_ok", True):
             continue
+        value = float(plan.get("value_rub") or plan.get("cost_rub") or 0.0)
+        if value > 0:
+            if value < min_value:
+                continue
+            profit_rub = value * move_pct / 100
+            roundtrip_cost = value * (2 * commission_pct + float(spread)) / 100
+            if profit_rub < cost_multiplier * roundtrip_cost:
+                continue
         reliability = float(cand.get("score", 0))
         if flow and flow.get("confirmed"):
             reliability += 10
@@ -492,6 +522,27 @@ def execute(client: FinamClient, cand: dict, cfg: dict, now: datetime | None = N
         return result
     quantity = lots * lotsize
     value = quantity * price
+    min_value = float(cfg.get("min_position_value_rub", 0.0) or 0.0)
+    if value < min_value:
+        result = {"status": "skipped", "reason": (
+            f"позиция {value:.0f} ₽ < минимума {min_value:.0f} ₽ "
+            f"({lots} лот × {lotsize} × {price})"
+        )}
+        _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_skipped", **result})
+        return result
+    spread = cand.get("spread_pct")
+    if spread is not None:
+        move_pct = float((cand.get("plan") or {}).get("move_pct", 0.0))
+        profit_rub = value * move_pct / 100
+        roundtrip_cost = value * (2 * float(cfg.get("commission_pct", 0.075)) + float(spread)) / 100
+        if profit_rub < float(cfg.get("cost_multiplier", 4.0)) * roundtrip_cost:
+            result = {"status": "skipped", "reason": (
+                f"ход до цели {move_pct:.2f}% ({profit_rub:.0f} ₽) < "
+                f"{cfg.get('cost_multiplier', 4.0)}× издержек ({roundtrip_cost:.0f} ₽: "
+                f"комиссия + спред {spread}%)"
+            )}
+            _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_skipped", **result})
+            return result
     load_after, _ = deposit_load_pct(account, futures_initial_margin(client, account))
     if load_after + value / equity * 100 >= float(cfg["max_deposit_load_pct"]):
         result = {"status": "skipped", "reason": f"после сделки нагрузка превысит {cfg['max_deposit_load_pct']}%"}
@@ -640,6 +691,26 @@ def execute_short(client: FinamClient, cand: dict, cfg: dict, now: datetime | No
 
     quantity = lots * lotsize
     value = quantity * price
+    min_value = float(cfg.get("min_position_value_rub", 0.0) or 0.0)
+    if value < min_value:
+        result = {"status": "skipped", "direction": -1, "reason": (
+            f"шорт {value:.0f} ₽ < минимума {min_value:.0f} ₽ "
+            f"({lots} лот × {lotsize} × {price})"
+        )}
+        _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_skipped", **result})
+        return result
+    spread = cand.get("spread_pct")
+    if spread is not None:
+        move_pct = float((cand.get("plan") or {}).get("move_pct", 0.0))
+        profit_rub = value * move_pct / 100
+        roundtrip_cost = value * (2 * float(cfg.get("commission_pct", 0.075)) + float(spread)) / 100
+        if profit_rub < float(cfg.get("cost_multiplier", 4.0)) * roundtrip_cost:
+            result = {"status": "skipped", "direction": -1, "reason": (
+                f"шорт: ход до цели {move_pct:.2f}% ({profit_rub:.0f} ₽) < "
+                f"{cfg.get('cost_multiplier', 4.0)}× издержек ({roundtrip_cost:.0f} ₽)"
+            )}
+            _journal({"ts": datetime.now(MSK).isoformat(), "action": "autotrade_short_skipped", **result})
+            return result
     load_after, _ = deposit_load_pct(account, futures_initial_margin(client, account))
     if load_after + value / equity * 100 >= float(cfg["max_deposit_load_pct"]):
         result = {"status": "skipped", "reason": f"после сделки нагрузка превысит {cfg['max_deposit_load_pct']}%", "direction": -1}

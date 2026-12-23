@@ -100,12 +100,15 @@ def test_size_lots_ten_percent_of_equity():
     assert size_lots(35_329, 5_000, 1, 10.0, 32_000) == 0
 
 
-def _cand(ticker="AAA", score=70, spread=0.1, move=4.0, rr=2.0, flow=None):
+def _cand(ticker="AAA", score=70, spread=0.1, move=4.0, rr=2.0, flow=None, value=10000.0, setup=None):
+    plan = {"move_pct": move, "rr": rr, "cost_ok": True, "value_rub": value}
+    if setup is not None:
+        plan["setup"] = setup
     return {
         "ticker": ticker,
         "score": score,
         "spread_pct": spread,
-        "plan": {"move_pct": move, "rr": rr, "cost_ok": True},
+        "plan": plan,
         "flow": flow,
     }
 
@@ -127,6 +130,22 @@ def test_pick_best_excludes_against_flow_and_wide_spread():
     ]
     best = pick_best(candidates, autotrade_cfg())
     assert best is not None and best["ticker"] == "OK"
+
+
+def test_pick_best_filters_pullback_bounce_tiny_value_and_payback():
+    cfg = autotrade_cfg()
+    # Отключённые сетапы (WR 12–20%) не допускаются даже с высоким score.
+    assert pick_best([_cand("PB", score=99, setup="pullback")], cfg) is None
+    assert pick_best([_cand("BN", score=99, setup="bounce")], cfg) is None
+    # Мелкая позиция < 2000 ₽ отсекается, 2500 ₽ уже проходит.
+    assert pick_best([_cand("SMALL", score=99, value=1500.0)], cfg) is None
+    ok_small = pick_best([_cand("MIN", score=99, value=2500.0)], cfg)
+    assert ok_small is not None and ok_small["ticker"] == "MIN"
+    # Ход 1.5% при спреде 0.25%: 1.5% < 4 × (0.15% + 0.25%) = 1.6%
+    assert pick_best([_cand("THIN", score=99, move=1.5, spread=0.25)], cfg) is None
+    # Тот же ход 1.5%, но спред 0.05%: 1.5% >= 4 × 0.20% = 0.8% — пропускаем.
+    ok = pick_best([_cand("OK", score=99, move=1.5, spread=0.05)], cfg)
+    assert ok is not None and ok["ticker"] == "OK"
 
 
 def test_pick_best_prefers_confirmed_flow_and_profit():

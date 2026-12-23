@@ -50,17 +50,40 @@ MSK = ZoneInfo("Europe/Moscow")
 SESSION_START = (7, 15)  # окно торговли с утренней сессии MOEX
 SESSION_END = (18, 40)
 
-DEFAULTS: dict[str, float] = {
+DEFAULTS: dict = {
     "min_turnover_rub": 20_000_000,   # ликвидность: не меньше 20 млн ₽ за день
     "min_trades": 500,
     "min_price": 1.0,
     "min_atr_pct": 0.8,               # иначе цель не отбивает комиссию
     "risk_pct": 0.5,                  # риск на сделку, % equity
     "commission_pct": 0.075,           # за сторону (проверено по отчёту Finam)
+    # 23.12.2026 по отчёту об убытках: pullback WR 12–14%, bounce 20% — отключены.
+    "allow_pullback": False,
+    "allow_bounce": False,
+    # Фильтр окупаемости: ход до цели ≥ 4× (комиссия туда-обратно + спред).
+    "cost_multiplier": 4.0,
+    "spread_pct_default": 0.2,        # если в строке ISS нет bid/offer
+    # Мелкие позиции (нижний квартиль 25%) дали −1939 ₽ при WR 13%.
+    # 2000 ₽ по одной стороне ≈ 4000 ₽ оборота туда-обратно и ~7% equity 29 тыс.
+    # (порог 8–10 тыс. ₽ по позиции при лимите 10% заблокировал бы все входы).
+    "min_position_value_rub": 2000.0,
 }
 
 
 CONFIG_FILE = Path(__file__).resolve().with_name("trade_config.json")
+
+
+def load_screener_config(config_path: Path | str | None = None) -> dict:
+    """Настройки секции screener из trade_config.json (без служебных _note)."""
+    path = Path(config_path) if config_path else CONFIG_FILE
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    block = cfg.get("screener") or {}
+    if not isinstance(block, dict):
+        return {}
+    return {k: v for k, v in block.items() if not str(k).startswith("_") and k in DEFAULTS}
 
 
 def load_pins(config_path: Path | str | None = None, today: date | None = None) -> set[str]:
@@ -337,7 +360,7 @@ def _pullback_density(row: dict, stats: dict) -> float | None:
 
 BOUNCE_ENTRY_FRAC = 0.0005  # вход «bounce» — на ~0.05% (пара пунктов) выше плотности
 BOUNCE_STOP_FRAC = 0.002    # стоп — на 0.2% НИЖЕ плотности, чтобы не срабатывал о неё
-BOUNCE_MIN_RISK_ATR = 0.3   # но не ближе 0.3 ATR: иначе R:R и размер позиции нереалистичны
+BOUNCE_MIN_RISK_ATR = 0.8   # стоп не ближе 0.8 ATR (отчёт: тесный стоп 0.3 ATR давал 20% WR)
 DENSITY_ZONE_FRAC = 0.002   # «плотность у цены» — ±0.2% (было ±20% — опечатка)
 
 
@@ -349,8 +372,39 @@ def is_fund(row: dict) -> bool:
     return "ETF" in name or "БПИФ" in name or "ПИФ" in name
 
 
+def _plan_cost_check(row: dict, entry: float, target: float, lots: int,
+                     lotsize: int, direction: int, cfg: dict) -> dict:
+    """Окупаемость: ожидаемый ход до цели ≥ 4× (комиссия туда-обратно + спред)
+    и стоимость позиции не меньше min_position_value_rub (отсечь мелкие лоты)."""
+    units = max(lots, 0) * max(lotsize, 1)
+    value_rub = entry * units
+    expected_rub = abs(target - entry) * units
+    bid = _f(row.get("BID"))
+    ask = _f(row.get("OFFER"))
+    if bid and ask and ask > bid > 0 and entry > 0:
+        spread_pct = (ask - bid) / entry * 100
+    else:
+        spread_pct = float(cfg.get("spread_pct_default", 0.2))
+    cost_pct = float(cfg["commission_pct"]) * 2 + max(spread_pct, 0.0)
+    cost_rub = value_rub * cost_pct / 100
+    mult = float(cfg.get("cost_multiplier", 4.0))
+    min_value = float(cfg.get("min_position_value_rub", 0.0) or 0.0)
+    payback_ok = expected_rub > 0 and expected_rub >= mult * cost_rub
+    min_value_ok = value_rub >= min_value
+    return {
+        "value_rub": round(value_rub, 2),
+        "profit_to_target_rub": round(expected_rub, 2),
+        "roundtrip_cost_rub": round(cost_rub, 2),
+        "roundtrip_cost_pct": round(cost_pct, 3),
+        "spread_pct_est": round(spread_pct, 3),
+        "payback_ok": bool(payback_ok),
+        "min_value_ok": bool(min_value_ok),
+        "cost_ok": bool(lots > 0 and payback_ok and min_value_ok),
+    }
+
+
 def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None, setup: str | None = None, density: float | None = None) -> dict:
-    cfg = {**DEFAULTS, **(cfg or {})}
+    cfg = {**DEFAULTS, **load_screener_config(), **(cfg or {})}
     last = _f(row.get("LAST")) or 0.0
     high, low = _f(row.get("HIGH")), _f(row.get("LOW"))
     atr_pct = stats.get("atr_pct") or 0.0
@@ -376,6 +430,7 @@ def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
     lots = size_position(entry, stop, equity, cfg["risk_pct"], lotsize, cash)
     move_pct = (target - entry) / entry * 100 if entry else 0.0
     rr = (target - entry) / (entry - stop) if entry > stop else 0.0
+    cost = _plan_cost_check(row, entry, target, lots, lotsize, 1, cfg)
     return {
         "setup": setup,
         "entry": round(entry, 4),
@@ -385,19 +440,18 @@ def trade_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
         "move_pct": round(move_pct, 2),
         "lots": lots,
         "shares": lots * lotsize,
-        "cost_rub": round(entry * lots * lotsize, 2),
+        "cost_rub": cost["value_rub"],
+        **cost,
         "risk_rub": round((entry - stop) * lots * lotsize, 2),
         "atr_pct": round(atr_pct, 2),
         "trigger_pct": round((entry / last - 1) * 100, 2) if last else 0.0,
-        # цель должна перекрывать комиссию на круг (2 стороны) с запасом
-        "cost_ok": move_pct >= cfg["commission_pct"] * 2 * 1.5,
     }
 
 
 # -- short (зеркальный список «in play short») --------------------------------
 SHORT_ENTRY_FRAC = 0.0005   # вход «bounce short» — на ~0.05% НИЖЕ плотности асков
 SHORT_STOP_FRAC = 0.002     # стоп — на 0.2% ВЫШЕ плотности
-SHORT_MIN_RISK_ATR = 0.3    # но не ближе 0.3 ATR
+SHORT_MIN_RISK_ATR = 0.8    # стоп не ближе 0.8 ATR (зеркально long)
 
 
 def classify_short(row: dict, stats: dict, density: bool = False) -> str:
@@ -473,7 +527,7 @@ def _rally_density(row: dict, stats: dict) -> float | None:
 def short_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str, float] | None = None,
                setup: str | None = None, density: float | None = None) -> dict:
     """Зеркальный план шорта: стоп сверху, цель снизу."""
-    cfg = {**DEFAULTS, **(cfg or {})}
+    cfg = {**DEFAULTS, **load_screener_config(), **(cfg or {})}
     last = _f(row.get("LAST")) or 0.0
     high, low = _f(row.get("HIGH")), _f(row.get("LOW"))
     atr_pct = stats.get("atr_pct") or 0.0
@@ -497,6 +551,7 @@ def short_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
     lots = size_short_position(entry, stop, equity, cfg["risk_pct"], lotsize, cash)
     move_pct = (entry - target) / entry * 100 if entry else 0.0
     rr = (entry - target) / (stop - entry) if stop > entry else 0.0
+    cost = _plan_cost_check(row, entry, target, lots, lotsize, -1, cfg)
     return {
         "setup": setup,
         "direction": -1,
@@ -507,11 +562,11 @@ def short_plan(row: dict, stats: dict, equity: float, cash: float, cfg: dict[str
         "move_pct": round(move_pct, 2),
         "lots": lots,
         "shares": lots * lotsize,
-        "cost_rub": round(entry * lots * lotsize, 2),
+        "cost_rub": cost["value_rub"],
+        **cost,
         "risk_rub": round((stop - entry) * lots * lotsize, 2),
         "atr_pct": round(atr_pct, 2),
         "trigger_pct": round((entry / last - 1) * 100, 2) if last else 0.0,
-        "cost_ok": move_pct >= cfg["commission_pct"] * 2 * 1.5,
     }
 
 
@@ -528,7 +583,7 @@ def screen(
     history: dict[str, list[dict]] | None = None,
     pin: set[str] | None = None,
 ) -> dict:
-    cfg = {**DEFAULTS, **(cfg or {})}
+    cfg = {**DEFAULTS, **load_screener_config(), **(cfg or {})}
     now = now or datetime.now(MSK)
     elapsed = session_fraction(now)
     rows = universe if universe is not None else fetch_board(board)
@@ -590,21 +645,31 @@ def screen(
         setup = classify(row, stats)
         density_level = None
         if setup == "pullback":
-            density_level = _pullback_density(row, stats)
-            if density_level is not None:
-                setup = "bounce"  # отскок от плотности подтверждён стаканом
-        plan = trade_plan(row, stats, equity, cash, cfg, setup=setup, density=density_level)
-        if not plan["cost_ok"]:
-            continue
+            if not cfg.get("allow_pullback", False):
+                setup = None  # pullback отключён: WR 12–14%
+            else:
+                density_level = _pullback_density(row, stats)
+                if density_level is not None:
+                    setup = "bounce" if cfg.get("allow_bounce", False) else "pullback"
+        elif setup == "bounce" and not cfg.get("allow_bounce", False):
+            setup = None
+        plan = trade_plan(row, stats, equity, cash, cfg, setup=setup, density=density_level) if setup else None
+        if plan is not None and not plan["cost_ok"]:
+            plan = None
 
         # Зеркальный short-список: только падающие бумаги, стоп сверху, цель снизу.
         if chg < 0:
             short_setup = classify_short(row, stats)
             short_density = None
             if short_setup == "pullback":
-                short_density = _rally_density(row, stats)
-                if short_density is not None:
-                    short_setup = "bounce"
+                if not cfg.get("allow_pullback", False):
+                    short_setup = "range"
+                else:
+                    short_density = _rally_density(row, stats)
+                    if short_density is not None and cfg.get("allow_bounce", False):
+                        short_setup = "bounce"
+            elif short_setup == "bounce" and not cfg.get("allow_bounce", False):
+                short_setup = "range"
             if short_setup != "range":
                 s_plan = short_plan(row, stats, equity, cash, cfg, setup=short_setup, density=short_density)
                 if s_plan["cost_ok"]:
@@ -629,6 +694,8 @@ def screen(
                         }
                     )
 
+        if plan is None:
+            continue  # сетап отключён (pullback/bounce) или не прошёл фильтр окупаемости
         if plan["setup"] == "breakdown":
             weak.append(
                 {

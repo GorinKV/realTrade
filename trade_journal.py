@@ -40,7 +40,7 @@ def _rub(change: dict) -> float:
 
 
 def fetch_commissions(client: FinamClient, start: datetime, end: datetime) -> dict[str, float]:
-    """Фактическая комиссия по дням (MSK) из /transactions."""
+    """Фактическая комиссия по дням MSK из /transactions (включая фьючерсы)."""
 
     def request(a: datetime, b: datetime) -> list[dict]:
         query = urllib.parse.urlencode({
@@ -115,23 +115,77 @@ def aggregate_fills(trades: list[dict]) -> list[dict]:
     return sorted(grouped.values(), key=lambda x: x["ts"])
 
 
-def build_deals(closed: list[dict], commissions: dict[str, float],
-                strategies: dict[str, dict]) -> list[dict]:
-    deals = [c for c in closed if c["buy"] is not None]
-    # дневной оборот — чтобы разложить фактическую комиссию по сделкам
-    turnover_by_day: dict[str, float] = defaultdict(float)
-    for d in deals:
-        if d["symbol"].endswith(FUTURES_SUFFIX):
+def order_turnover(trades: list[dict]) -> dict[str, dict]:
+    """Оборот каждой заявки (order_id) за день MSK — база для атрибуции комиссии."""
+    out: dict[str, dict] = {}
+    for t in trades or []:
+        oid = str(t.get("order_id") or "").strip()
+        if not oid:
             continue
-        turnover_by_day[d["sell_ts"].date().isoformat()] += (d["buy"] + d["sell"]) * d["qty"]
+        ts = t.get("ts")
+        if not isinstance(ts, datetime):
+            continue
+        rec = out.setdefault(oid, {
+            "day": ts.astimezone(MSK).date().isoformat(),
+            "qty": 0.0,
+            "value": 0.0,
+        })
+        qty = float(t.get("qty") or 0.0)
+        rec["qty"] += qty
+        rec["value"] += qty * float(t.get("price") or 0.0)
+    return out
 
+
+def build_deals(closed: list[dict], commissions: dict[str, float],
+                strategies: dict[str, dict], trades: list[dict] | None = None) -> list[dict]:
+    """Закрытые FIFO-сделки с фактической комиссией.
+
+    Комиссия дня (включая фьючерсы) раскладывается по фактическим заявкам
+    order_id пропорционально их обороту, а затем доля заявки переносится в
+    сделку по количеству (при частичном закрытии — пропорционально qty).
+    Так фьючерсные комиссии и мелкие/крупные заявки учитываются честнее,
+    чем размазывание дневной комиссии только по акционному обороту.
+    """
+    deals = [c for c in closed if c["buy"] is not None]
+    orders = order_turnover(trades or [])
+    if orders:
+        day_values: dict[str, float] = defaultdict(float)
+        for rec in orders.values():
+            day_values[rec["day"]] += rec["value"]
+        order_comm: dict[str, float] = {}
+        for oid, rec in orders.items():
+            total = day_values.get(rec["day"]) or 0.0
+            order_comm[oid] = commissions.get(rec["day"], 0.0) * rec["value"] / total if total > 0 else 0.0
+        for d in deals:
+            comm = 0.0
+            matched = False
+            for oid in (d.get("buy_order_id"), d.get("sell_order_id")):
+                rec = orders.get(str(oid)) if oid else None
+                if rec and rec["qty"] > 0:
+                    comm += order_comm[str(oid)] * d["qty"] / rec["qty"]
+                    matched = True
+            if not matched:
+                # Ручная/без order_id: fallback — по обороту сделок той же даты.
+                day = d["sell_ts"].astimezone(MSK).date().isoformat()
+                day_deals = [
+                    x for x in deals
+                    if x["sell_ts"].astimezone(MSK).date().isoformat() == day
+                ]
+                tot = sum((x["buy"] + x["sell"]) * x["qty"] for x in day_deals)
+                comm = (commissions.get(day, 0.0)
+                        * ((d["buy"] + d["sell"]) * d["qty"] / tot) if tot else 0.0)
+            d["commission"] = comm
+    else:
+        turnover_by_day: dict[str, float] = defaultdict(float)
+        for d in deals:
+            day = d["sell_ts"].astimezone(MSK).date().isoformat()
+            turnover_by_day[day] += (d["buy"] + d["sell"]) * d["qty"]
+        for d in deals:
+            day = d["sell_ts"].astimezone(MSK).date().isoformat()
+            turnover = (d["buy"] + d["sell"]) * d["qty"]
+            total = turnover_by_day.get(day) or 0.0
+            d["commission"] = commissions.get(day, 0.0) * turnover / total if total else 0.0
     for d in deals:
-        day = d["sell_ts"].date().isoformat()
-        turnover = (d["buy"] + d["sell"]) * d["qty"]
-        if d["symbol"].endswith(FUTURES_SUFFIX) or not turnover_by_day.get(day):
-            d["commission"] = 0.0
-        else:
-            d["commission"] = commissions.get(day, 0.0) * turnover / turnover_by_day[day]
         strat = strategies.get(str(d.get("buy_order_id"))) or strategies.get(
             str(d.get("sell_order_id"))
         ) or {}
@@ -261,10 +315,11 @@ def collect(days: int) -> tuple[list[dict], list[dict], datetime, datetime]:
     client = FinamClient(timeout=30)
     now = datetime.now(MSK)
     start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    trades = aggregate_fills(er.fetch_trades(client, days=days))
+    raw_trades = er.fetch_trades(client, days=days)
+    trades = aggregate_fills(raw_trades)
     _, closed = er.match_fifo(trades)
     commissions = fetch_commissions(client, start, now)
-    deals = build_deals(closed, commissions, load_strategies())
+    deals = build_deals(closed, commissions, load_strategies(), trades=trades)
 
     acc = client.account()
     positions = []

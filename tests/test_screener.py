@@ -133,6 +133,13 @@ def test_screen_bounce_setup_from_density(monkeypatch):
             for d in range(10, 22)
         ],
     }
+    # По умолчанию bounce отключён (отчёт: WR 20%); включаем явно для геометрии.
+    off = screener.screen(
+        equity=100_000, cash=100_000, top=10,
+        now=datetime(2026, 11, 24, 12, 0, tzinfo=MSK),
+        universe=universe, history=history,
+    )
+    assert "BOUN" not in [c["ticker"] for c in off["candidates"]]
     result = screener.screen(
         equity=100_000,
         cash=100_000,
@@ -140,6 +147,7 @@ def test_screen_bounce_setup_from_density(monkeypatch):
         now=datetime(2026, 11, 24, 12, 0, tzinfo=MSK),
         universe=universe,
         history=history,
+        cfg={"allow_pullback": True, "allow_bounce": True},
     )
     tickers = [c["ticker"] for c in result["candidates"]]
     assert "BOUN" in tickers
@@ -153,8 +161,8 @@ def test_screen_bounce_setup_from_density(monkeypatch):
 
 def test_screen_keeps_pinned_outside_top():
     universe = [
-        _row(SECID="HOT", LAST=102.0, LASTTOPREVPRICE=3.0, HIGH=102.5, VALTODAY_RUR=900_000_000.0),
-        _row(SECID="PIN", LAST=100.5, LASTTOPREVPRICE=1.0, HIGH=101.0, VALTODAY_RUR=400_000_000.0),
+        _row(SECID="HOT", LAST=102.0, LASTTOPREVPRICE=3.0, HIGH=102.5, LOW=99.0, VALTODAY_RUR=900_000_000.0),
+        _row(SECID="PIN", LAST=101.5, LASTTOPREVPRICE=1.0, HIGH=102.0, LOW=99.0, VALTODAY_RUR=400_000_000.0),
     ]
     history = {
         t: [
@@ -249,11 +257,15 @@ def test_trade_plan_geometry_and_cost_gate():
 
     low_vol = screener.trade_plan(_row(LAST=100.0), _stats(atr_pct=0.05), equity=100_000, cash=100_000)
     assert low_vol["cost_ok"] is False
+    # Тот же прибыльный план, но слишком мелкий лот (< 2000 ₽) отсекается порогом размера.
+    small = screener.trade_plan(row, _stats(atr_pct=3.0), equity=100_000, cash=1_000)
+    assert small["value_rub"] < 2000.0 and small["min_value_ok"] is False
+    assert small["cost_ok"] is False
 
 
 def test_screen_filters_liquidity_and_builds_weak_list():
     universe = [
-        _row(SECID="GOOD", LAST=100.0, LASTTOPREVPRICE=2.5, HIGH=101.0, VALTODAY_RUR=500_000_000.0),
+        _row(SECID="GOOD", LAST=101.5, LASTTOPREVPRICE=2.5, HIGH=102.0, LOW=99.0, VALTODAY_RUR=500_000_000.0),
         _row(SECID="TINY", LAST=100.0, VALTODAY_RUR=100_000.0),
         _row(SECID="DOWN", LAST=99.0, LASTTOPREVPRICE=-3.0, LOW=98.5, HIGH=103.0),
     ]
@@ -316,7 +328,7 @@ def test_short_plan_geometry_is_mirror_of_long():
 
 def test_screen_puts_falling_stock_in_short_list_not_long():
     universe = [
-        _row(SECID="GOOD", LAST=100.0, LASTTOPREVPRICE=2.5, HIGH=101.0, VALTODAY_RUR=500_000_000.0),
+        _row(SECID="GOOD", LAST=101.5, LASTTOPREVPRICE=2.5, HIGH=102.0, LOW=99.0, VALTODAY_RUR=500_000_000.0),
         _row(SECID="DOWN", LAST=99.0, LASTTOPREVPRICE=-3.0, LOW=98.5, HIGH=103.0),
     ]
     hist = [
