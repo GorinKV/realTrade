@@ -746,6 +746,13 @@ def place_take_profits(c: FinamClient, skip: set[str] | None = None) -> None:
         covered = sum(o["tp_qty"] for o in orders if o["tp"] > 0)
         tp_cur = max((o["tp"] for o in orders if o["tp"] > 0), default=0.0)
         stale = bool(tp_cur) and abs(tp_cur - tp_target) / tp_target > TP_REPLACE_TOLERANCE
+        if tp_cur:
+            # Тейк, который уже ближе к рынку, чем расчётная цель 2,5 ATR,
+            # не отодвигаем (ручной или подтянутый тейк, как 0.1% от цены).
+            # Отдаляем тейк только если он дальше цели.
+            tp_valid = (tp_cur < last) if short else (tp_cur > last)
+            tp_tighter = (tp_cur >= tp_target) if short else (tp_cur <= tp_target)
+            stale = not (tp_valid and tp_tighter) and stale
         if covered == 0:
             _place_protection(c, sym, volume, last, None, tp_target,
                               "take profit 2.5 ATR", side=want)

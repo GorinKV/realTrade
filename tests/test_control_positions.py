@@ -207,17 +207,28 @@ def test_take_profit_skipped_when_price_above_target():
     assert client.placed == []
 
 
-def test_take_profit_moves_from_stale_level():
-    """Старый TP +10% (105 при цели 110) — переставляется на уровень 2.5 ATR, SL сохраняется."""
+def test_take_profit_moves_from_stale_far_level():
+    """Дальний TP +15% (115 при цели 110) — переставляется на 2.5 ATR, SL сохраняется."""
     client = FakeClient(
         positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
-        orders=[_sl_order("T@MISX", 40, 94.5, tp=105.0, tp_qty=40)],
+        orders=[_sl_order("T@MISX", 40, 94.5, tp=115.0, tp_qty=40)],
     )
     control_positions.place_take_profits(client)
     assert client.canceled == ["sl1"]
     assert client.placed[-1]["quantity"] == 40
     assert client.placed[-1]["tp"] == 110.0
     assert client.placed[-1]["sl"] == 94.5
+
+
+def test_take_profit_preserves_tighter_manual_level():
+    """Ближний TP (105 при цели 110, цена 95) не отодвигается обратно на 2.5 ATR."""
+    client = FakeClient(
+        positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)],
+        orders=[_sl_order("T@MISX", 40, 94.5, tp=105.0, tp_qty=40)],
+    )
+    control_positions.place_take_profits(client)
+    assert client.canceled == []
+    assert client.placed == []
 
 
 def test_take_profit_skipped_without_atr(monkeypatch):
