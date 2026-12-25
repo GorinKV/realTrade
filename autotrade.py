@@ -34,6 +34,9 @@ SL_LIMIT_SLIPPAGE_FRAC = 0.05
 
 AUTOTRADE_DEFAULTS: dict = {
     "enabled": True,
+    # Даты (МСК, YYYY-MM-DD), в которые запрещены новые входы (лонг и шорт).
+    # Защитные SL/TP и закрытие позиций продолжают работать.
+    "no_entry_dates": [],
     "max_trades_per_day": 50,
     "max_deposit_load_pct": 95.0,
     "size_pct_of_equity": 10.0,
@@ -364,13 +367,19 @@ def check_rule(client: FinamClient, cfg: dict, now: datetime | None = None) -> d
     account = client.account()
     trades = count_today_trades(client.orders(), now)
     load, detail = deposit_load_pct(account, futures_initial_margin(client, account))
+    today = _today(now)
+    no_entry_dates = {str(x) for x in (cfg.get("no_entry_dates") or [])}
+    entries_blocked_today = today in no_entry_dates
     allowed = (
         bool(cfg["enabled"])
+        and not entries_blocked_today
         and trades < int(cfg["max_trades_per_day"])
         and load < float(cfg["max_deposit_load_pct"])
     )
     if not cfg["enabled"]:
         reason = "автоторговля выключена"
+    elif entries_blocked_today:
+        reason = f"{today}: новые входы запрещены (no_entry_dates)"
     elif trades >= int(cfg["max_trades_per_day"]):
         reason = f"сделок сегодня {trades} ≥ {cfg['max_trades_per_day']}"
     elif load >= float(cfg["max_deposit_load_pct"]):

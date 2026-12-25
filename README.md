@@ -186,7 +186,10 @@ python generate_analysis_report.py --no-telegram
    журнал — `trades_journal.jsonl` (в git не попадает).
 
 Отключить: `--no-autotrade` у отчёта или `"autotrade": {"enabled": false}`
-в `trade_config.json`.
+в `trade_config.json`. Для запрета новых входов только на конкретную дату
+(МСК) есть `autotrade.no_entry_dates` (список `YYYY-MM-DD`): в эти даты
+блокируются и лонг, и шорт, но защитные SL/TP и закрытие позиций работают;
+на следующий день входы автоматически разрешаются.
 
 ## Правила отбора и выставления сделок
 

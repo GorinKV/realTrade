@@ -217,6 +217,24 @@ def test_check_rule_respects_enabled_flag():
     assert "выключена" in state["reason"]
 
 
+def test_check_rule_blocks_configured_no_entry_date():
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    cfg["no_entry_dates"] = ["2026-11-24"]
+    state = check_rule(FakeClient(trades=0), cfg, NOW)
+    assert state["allowed"] is False
+    assert "новые входы запрещены" in state["reason"]
+
+
+def test_check_rule_no_entry_date_is_date_scoped():
+    cfg = autotrade_cfg()
+    cfg["enabled"] = True
+    cfg["no_entry_dates"] = ["2026-11-24"]
+    next_day = datetime(2026, 11, 25, 12, 0, tzinfo=MSK)
+    state = check_rule(FakeClient(trades=0), cfg, next_day)
+    assert state["allowed"] is True
+
+
 class _AssetClient:
     """Клиент-заглушка: только шаг цены фьючерса."""
 
