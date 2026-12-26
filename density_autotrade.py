@@ -55,7 +55,7 @@ DEFAULTS: dict = {
     "size_pct_of_equity": 10.0,
     "max_orders_active": 12,
     "max_total_exposure_pct": 120.0,
-    "max_new_per_scan": 10,
+    "max_new_per_scan": 12,
     "min_score": 35.0,
     # Вселенная: ликвидные акции TQBR (средний дневной оборот / сегодняшний).
     "min_avg_turnover_rub": 5_000_000.0,
@@ -72,9 +72,10 @@ DEFAULTS: dict = {
     "entry_offset_ticks": 1,
     "small_density_offset_ticks": 2,
     "stop_offset_ticks": 1,
-    # Ориентир правила — 4–5 шагов от входа. Для узкого кластера в 1–2 уровня
-    # не ставим стоп ближе 4 шагов, чтобы шум/спред не выбивал позицию.
-    "min_stop_ticks": 4,
+    # Ориентир правила — 4–5 шагов, но для узкого кластера 1–2 уровня
+    # допускаются 2–3 шага: стоп идёт сразу за дальним краем кластера.
+    # 0 — без принудительного минимума.
+    "min_stop_ticks": 0,
     "take_ticks": 22,
     "trail_trigger_ticks": 8,
     "trail_tp_ticks": 28,
@@ -347,7 +348,7 @@ def build_plan(
     near_k = int(cluster["near_k"])
     far_k = int(cluster["far_k"])
     stop_off = int(cfg.get("stop_offset_ticks", 1))
-    min_stop = max(1, int(cfg.get("min_stop_ticks", 4)))
+    min_stop = max(0, int(cfg.get("min_stop_ticks", 0)))
     take = int(cfg["take_ticks"])
     if is_long:
         entry_k = near_k + offset
@@ -1217,6 +1218,10 @@ def reconcile_pending(
         if not ob:
             continue  # нет данных — заявку не снимаем вслепую
         side = rec.get("ticker_side") or ("bids" if int(rec.get("direction") or 1) > 0 else "asks")
+        if not (ob.get(side) or []):
+            # Стакан очищается после закрытия сессии/на перезапуске сервиса:
+            # пустая сторона — это отсутствие данных, а не уход плотности.
+            continue
         tick = float(rec.get("tick") or 0.0)
         anchor_price = float(rec.get("anchor_price") or 0.0)
         anchor_qty = float(rec.get("anchor_qty") or 0.0)

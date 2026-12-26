@@ -113,21 +113,21 @@ def test_plan_long_standard_and_small_density_offset():
     cl = _cluster("bids", 9998, 9997)
     p = d.build_plan("bids", cl, 0.01, [], cfg)
     assert p["entry"] == 99.99           # 1 шаг перед ближним краем (9998+1)
-    assert p["stop"] == 99.95            # ориентир 4 шага (за краем было бы 99.96)
+    assert p["stop"] == 99.96            # 1 шаг за дальним краем (9997-1) = 3 шага
     assert p["target"] == 100.21         # +22 шага от входа
-    assert p["stop_ticks"] == 4.0
+    assert p["stop_ticks"] == 3.0
     assert p["take_ticks"] == 22
 
-    # Узкий кластер: стоп не ближе ориентира 4 шагов.
+    # Узкий кластер в 1 уровень: владелец разрешил стоп 2–3 шага.
     cl1 = _cluster("bids", 10000, 10000)
     p1 = d.build_plan("bids", cl1, 0.01, [], cfg)
-    assert p1["stop_ticks"] == 4.0
-    assert p1["entry"] == 100.01 and p1["stop"] == 99.97
+    assert p1["stop_ticks"] == 2.0
+    assert p1["entry"] == 100.01 and p1["stop"] == 99.99
 
     # Малая плотность прямо перед кластером — вход на 2 шага.
     p2 = d.build_plan("bids", cl, 0.01, [{"price": 99.99}], cfg)
     assert p2["entry"] == 100.00         # 9998+2
-    assert p2["stop"] == 99.96           # 4 шага
+    assert p2["stop"] == 99.96           # 9997-1 = 4 шага
     assert p2["target"] == 100.22
 
 
@@ -365,6 +365,30 @@ def test_reconcile_pending_cancels_when_anchor_density_gone():
     assert row["action"] == "autotrade" and row["status"] == "cancelled_density_gone"
 
 
+def test_reconcile_pending_keeps_order_when_orderbook_side_is_empty():
+    state = {
+        "pending": {"O1": {
+            "order_id": "O1", "symbol": "SBER@MISX", "ticker": "SBER",
+            "order_side": "BUY", "direction": 1, "ticker_side": "bids",
+            "quantity": 10, "entry": 100.01, "stop": 99.96, "target": 100.23,
+            "tick": 0.01, "anchor_price": 99.98, "anchor_qty": 6000.0,
+        }},
+        "positions": {}, "last_cancel": {}, "entries_today": {},
+    }
+    client = FakeCancelClient({"order_id": "O1", "status": "ORDER_STATUS_NEW",
+                               "executed_quantity": "0"})
+    # После закрытия сессии T-Invest отдаёт пустой стакан (1970-01-01).
+    ob = {"bids": [], "asks": []}
+    events = d.reconcile_pending(
+        client, state, d.DEFAULTS, datetime(2026, 12, 28, 11, 0, tzinfo=MSK),
+        orders=[{"order_id": "O1", "status": "ORDER_STATUS_NEW", "executed_quantity": "0"}],
+        orderbook_fn=lambda t: ob, notify=False,
+    )
+    assert "O1" in state["pending"]
+    assert client.cancelled == []
+    assert events == []
+
+
 def test_reconcile_pending_filled_opens_position_and_journal_is_autotrade():
     state = {
         "pending": {"O1": {
@@ -461,9 +485,9 @@ def test_place_orders_limits_12_orders_and_120_percent_exposure():
     assert "T12" not in tickers and "T13" not in tickers
 
 
-def test_place_orders_slots_respect_max_new_per_scan():
+def test_place_orders_slots_respect_total_limit_12():
     root = load_config()
-    cfg = {**d.DEFAULTS}  # max_orders_active=12, max_new_per_scan=10
+    cfg = {**d.DEFAULTS}  # max_orders_active=12, max_new_per_scan=12
     client = FakeOrderClient(equity=30000.0)
     state = {"pending": {}, "positions": {}, "last_cancel": {}, "entries_today": {}}
     now = datetime(2026, 12, 28, 11, 0, tzinfo=MSK)
@@ -472,7 +496,7 @@ def test_place_orders_slots_respect_max_new_per_scan():
         account=client.account(), positions=[], active_orders=[],
         root_cfg=root, notify=False, preflight_fn=_ok_preflight,
     )
-    assert len(state["pending"]) == 10
+    assert len(state["pending"]) == 12  # все 12 слотов выставляются за один скан
     d.place_orders(
         client, state, _candidates(14), cfg, now,
         account=client.account(), positions=[], active_orders=[],
