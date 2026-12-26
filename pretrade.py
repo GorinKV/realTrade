@@ -326,14 +326,19 @@ def preflight(
         spread = book.get("spread_pct")
         spread_ok = spread is not None and spread <= float(cfg["max_spread_pct"])
         checks.append(Check("спред", spread_ok, f"{spread:.2f}%" if spread is not None else "нет стакана"))
-        depth_ok = (book.get("ask_depth") or 0) >= quantity if side == "SIDE_BUY" else (book.get("bid_depth") or 0) >= quantity
-        checks.append(
-            Check(
-                "глубина стакана",
-                bool(depth_ok),
-                f"биды {book.get('bid_depth') or 0:.0f} / аски {book.get('ask_depth') or 0:.0f} шт, нужно {quantity}",
+        if cfg.get("check_depth", True):
+            depth_ok = (book.get("ask_depth") or 0) >= quantity if side == "SIDE_BUY" else (book.get("bid_depth") or 0) >= quantity
+            checks.append(
+                Check(
+                    "глубина стакана",
+                    bool(depth_ok),
+                    f"биды {book.get('bid_depth') or 0:.0f} / аски {book.get('ask_depth') or 0:.0f} шт, нужно {quantity}",
+                )
             )
-        )
+        else:
+            # Сетап плотностей ставит лимит на уровне кластера, а не по
+            # лучшему bid/ask: глубина топ-5 уровней к такой заявке не относится.
+            checks.append(Check("глубина стакана", True, "пропущена для лимита на кластере", blocking=False))
     except Exception as exc:  # noqa: BLE001
         checks.append(Check("котировка", False, f"ошибка данных: {exc}"))
 
@@ -360,7 +365,16 @@ def preflight(
         cash = client.cash_rub()
         if side == "SIDE_BUY":
             need = effective * quantity * (1 + float(cfg["commission_pct"]) / 100)
-            checks.append(Check("кэш", cash >= need, f"нужно {need:,.2f} ₽, есть {cash:,.2f} ₽".replace(",", " ")))
+            allow_margin = bool(cfg.get("allow_margin", False))
+            checks.append(
+                Check(
+                    "кэш",
+                    cash >= need,
+                    (f"нужно {need:,.2f} ₽, есть {cash:,.2f} ₽".replace(",", " ")
+                     + (" — допускается маржа сетапа (лимит 120%)" if allow_margin and cash < need else "")),
+                    blocking=not allow_margin,
+                )
+            )
         else:
             have = have_pos = _position_qty(client, symbol)
             if have >= quantity:
@@ -475,28 +489,32 @@ def preflight_sltp(
     else:
         checks.append(Check("позиция", have >= quantity, f"защищаем {quantity} из {have:.0f} шт"))
 
+    min_stop = float(cfg.get("sltp_min_stop_pct", 0.05))
+    min_take = float(cfg.get("sltp_min_take_pct", 0.05))
+    max_stop = float(cfg.get("sltp_max_stop_pct", 20.0))
+    max_take = float(cfg.get("sltp_max_take_pct", 50.0))
     if last is None:
         checks.append(Check("котировка", False, "нет последней цены"))
     elif is_short:
         if sl_price is not None:
             dist = (sl_price - last) / last * 100
-            ok = 0.05 <= dist <= 20
-            checks.append(Check("стоп", ok, f"SL {sl_price} = +{dist:.2f}% от last {last} (допустимо 0.05–20%)"))
+            ok = min_stop <= dist <= max_stop
+            checks.append(Check("стоп", ok, f"SL {sl_price} = +{dist:.2f}% от last {last} (допустимо {min_stop:g}–{max_stop:g}%)"))
         if tp_price is not None:
             dist = (last - tp_price) / last * 100
-            ok = 0.05 <= dist <= 50
-            checks.append(Check("тейк", ok, f"TP {tp_price} = −{dist:.2f}% от last {last} (допустимо 0.05–50%)"))
+            ok = min_take <= dist <= max_take
+            checks.append(Check("тейк", ok, f"TP {tp_price} = −{dist:.2f}% от last {last} (допустимо {min_take:g}–{max_take:g}%)"))
         if sl_price is not None and tp_price is not None:
             checks.append(Check("геометрия", tp_price < last < sl_price, f"TP {tp_price} < last {last} < SL {sl_price}"))
     else:
         if sl_price is not None:
             dist = (last - sl_price) / last * 100
-            ok = 0.05 <= dist <= 20
-            checks.append(Check("стоп", ok, f"SL {sl_price} = {dist:.2f}% от last {last} (допустимо 0.05–20%)"))
+            ok = min_stop <= dist <= max_stop
+            checks.append(Check("стоп", ok, f"SL {sl_price} = {dist:.2f}% от last {last} (допустимо {min_stop:g}–{max_stop:g}%)"))
         if tp_price is not None:
             dist = (tp_price - last) / last * 100
-            ok = 0.05 <= dist <= 50
-            checks.append(Check("тейк", ok, f"TP {tp_price} = +{dist:.2f}% от last {last} (допустимо 0.05–50%)"))
+            ok = min_take <= dist <= max_take
+            checks.append(Check("тейк", ok, f"TP {tp_price} = +{dist:.2f}% от last {last} (допустимо {min_take:g}–{max_take:g}%)"))
         if sl_price is not None and tp_price is not None:
             checks.append(Check("геометрия", sl_price < last < tp_price, f"SL {sl_price} < last {last} < TP {tp_price}"))
 

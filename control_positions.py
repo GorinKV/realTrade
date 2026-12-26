@@ -44,6 +44,7 @@ AGGRESSIVE_PROFIT_PCT = 3.0
 AGGRESSIVE_TRAIL_FRAC = 0.005
 STOP_LOSS_FRAC = 0.005  # аварийный стоп 0.5% от цены, если плана сделки нет
 JOURNAL = Path(__file__).with_name("trades_journal.jsonl")
+DENSITY_STATE_FILE = Path(__file__).with_name("density_state.json")
 TAKE_PROFIT_ATR = 2.5  # тейк-профит: вход + 2.5 дневных ATR
 TP_REPLACE_TOLERANCE = 0.02  # TP переставляем, если уровень отличается больше чем на 2%
 # Стоп-заявка при срабатывании превращается в лимитную по этой цене (SELL ниже
@@ -270,6 +271,24 @@ def warm_atr_for_positions(c: FinamClient) -> None:
     ]
     if tickers:
         _atr_pct_map(tickers)
+
+
+def density_position_symbols(state_path: Path | None = None) -> set[str]:
+    """Символы открытых позиций сетапа плотностей (у них свой трейлинг +8→BE/TP+28).
+
+    Общий трейлинг акций (1% → безубыток и агрессивный >3%) и пересчёт TP
+    по 2.5 ATR к этим позициям не применяются: правило сетапа фиксирует
+    SL на безубытке и TP +28 шагов после прохода +8 шагов и дальше не трейлит.
+    """
+    path = state_path or DENSITY_STATE_FILE
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    positions = state.get("positions") if isinstance(state, dict) else None
+    if not isinstance(positions, dict):
+        return set()
+    return {norm_symbol(sym) for sym in positions if sym}
 
 
 def plan_levels_from_journal(symbol: str, journal: Path | None = None) -> dict | None:
@@ -891,10 +910,16 @@ def main(mode: str = "all") -> None:
         skip |= manage_futures(c)
     if mode in ("all", "stocks"):
         warm_atr_for_positions(c)
-        skip |= rearm_limit_stops(c, skip)
-        skip |= trail_longs(c, skip)
+        density_syms = density_position_symbols()
+        # Позиции сетапа плотностей ведёт density_autotrade.py: его специальный
+        # трейлинг +8 шагов → безубыток / TP +28 и фиксированный TP не должны
+        # перебиваться общим трейлингом 1%/3% и 2.5 ATR.
+        skip |= rearm_limit_stops(c, skip | density_syms)
+        skip |= trail_longs(c, skip | density_syms)
+        # Аварийное доливание защиты оставляем как страховку: если защита уже
+        # полная, функция ничего не меняет, а при сбое возьмёт план из журнала.
         skip |= place_stops_for_unprotected(c, skip)
-        place_take_profits(c, skip)
+        place_take_profits(c, skip | density_syms)
 
     # Минутный режим не тратит запросы на повторы и печатает карточку только
     # когда что-то менял: иначе каждый прогон — лишние вызовы API и шум в логе.

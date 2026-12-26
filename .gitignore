@@ -14,3 +14,8 @@ control_positions_stocks.heartbeat
 atr_cache.json
 evening_report.cron.log
 trade_journal.cron.log
+density_state.json
+density_market_cache.json
+density_universe_cache.json
+density_scan_latest.json
+density_autotrade.cron.log
