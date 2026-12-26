@@ -887,8 +887,6 @@ def entries_allowed(root_cfg: dict, cfg: dict, now: datetime | None = None) -> t
     state, note = pretrade._session_state(now, root_cfg)
     if state != "main":
         return False, note
-    if now.weekday() >= 5:
-        return False, "выходной день (биржа не торгует)"
     if not is_trading_day(now):
         return False, "MOEX ISS: сегодня торгов нет (праздник/выходной)"
     return True, "входы разрешены"
@@ -905,8 +903,6 @@ def is_trading_day(now: datetime | None = None) -> bool:
     при сбое ISS он мог быть преждевременным.
     """
     now = (now or datetime.now(MSK)).astimezone(MSK)
-    if now.weekday() >= 5:
-        return False
     key = now.date().isoformat()
     if _TRADING_DAY_CACHE.get(key):
         return True

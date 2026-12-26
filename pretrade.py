@@ -31,6 +31,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from finam_client import FinamClient, book_summary, norm_symbol, num
+import trading_schedule
 
 MSK = ZoneInfo("Europe/Moscow")
 CONFIG_FILE = Path(__file__).with_name("trade_config.json")
@@ -109,8 +110,8 @@ def _session_state(now: datetime, cfg: dict) -> tuple[str, str]:
     """Состояние окна: main / evening / evening_closed / closed / weekend."""
     session = cfg.get("session") or {}
     now = now.astimezone(MSK)
-    if now.weekday() >= 5:
-        return "weekend", "выходной день (биржа не торгует)"
+    if not trading_schedule.is_trading_day(now):
+        return "weekend", "выходной день по расписанию MOEX (биржа не торгует)"
     minutes = now.hour * 60 + now.minute
 
     def parse(text: str, fallback: int) -> int:

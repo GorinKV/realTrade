@@ -18,9 +18,12 @@
 import copy
 import json
 import logging
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("uvicorn.error")
+MSK = ZoneInfo("Europe/Moscow")
 
 SCHEDULE_FILE = Path(__file__).resolve().parent / "trading_schedule.json"
 
@@ -82,3 +85,21 @@ def load_schedule() -> dict:
         log.warning("trading_schedule: файл не прочитан (%s: %s), дефолт",
                     type(e).__name__, e)
         return copy.deepcopy(DEFAULT_SCHEDULE)
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    """Торговый ли день по расписанию MOEX (trading_schedule.json).
+
+    В режиме 24_7 MOEX торгует все дни недели (включая выходные);
+    в режиме window — только дни из weekdays. Праздники дополнительно
+    проверяются по MOEX ISS там, где доступны свечи.
+    """
+    sched = load_schedule()
+    if sched.get("mode") == "24_7":
+        return True
+    now = (now or datetime.now(MSK)).astimezone(MSK)
+    weekdays = sched.get("weekdays") or [0, 1, 2, 3, 4]
+    try:
+        return now.weekday() in {int(x) for x in weekdays}
+    except (TypeError, ValueError):
+        return now.weekday() < 5

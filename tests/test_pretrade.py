@@ -166,9 +166,10 @@ def test_session_window():
     inside, _ = pretrade._in_session(datetime(2026, 11, 24, 12, 0, tzinfo=MSK), cfg)
     evening, _ = pretrade._in_session(datetime(2026, 11, 24, 20, 0, tzinfo=MSK), cfg)
     night, _ = pretrade._in_session(datetime(2026, 11, 24, 3, 0, tzinfo=MSK), cfg)
-    weekend, weekend_note = pretrade._in_session(datetime(2026, 11, 28, 12, 0, tzinfo=MSK), cfg)
+    weekend, _ = pretrade._in_session(datetime(2026, 11, 28, 12, 0, tzinfo=MSK), cfg)
     assert morning and inside and not evening and not night and not before_open
-    assert not weekend and "выходной" in weekend_note
+    # MOEX торгует 24/7 (trading_schedule.json): суббота — не блокировка по умолчанию.
+    assert weekend
 
 
 def test_evening_session_allows_only_closing():
@@ -265,8 +266,7 @@ def test_futures_sltp_child_fill_is_not_counted_as_entry():
     assert verdict.ok, verdict.render()
 
 
-def test_preflight_blocks_on_weekend():
+def test_preflight_allows_weekend_per_moex_schedule():
     saturday = datetime(2026, 11, 28, 12, 0, tzinfo=MSK)
     verdict = _preflight(FakeClient(), "SBER", "BUY", 1, 100.0, now=saturday)
-    assert not verdict.ok
-    assert any(c.name == "сессия" for c in verdict.failures)
+    assert verdict.ok, verdict.render()
