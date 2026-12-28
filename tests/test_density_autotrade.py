@@ -365,6 +365,32 @@ def test_reconcile_pending_cancels_when_anchor_density_gone():
     assert row["action"] == "autotrade" and row["status"] == "cancelled_density_gone"
 
 
+def test_reconcile_pending_drops_canceled_order_with_single_l():
+    """Finam отдаёт ORDER_STATUS_CANCELED (одна L) — не держать его в pending."""
+    state = {
+        "pending": {"O1": {
+            "order_id": "O1", "symbol": "SBER@MISX", "ticker": "SBER",
+            "order_side": "BUY", "direction": 1, "ticker_side": "bids",
+            "quantity": 10, "entry": 100.01, "stop": 99.96, "target": 100.23,
+            "tick": 0.01, "anchor_price": 99.98, "anchor_qty": 6000.0,
+        }},
+        "positions": {}, "last_cancel": {}, "entries_today": {},
+    }
+    client = FakeCancelClient({"order_id": "O1", "status": "ORDER_STATUS_CANCELED",
+                               "executed_quantity": "0"})
+    events = d.reconcile_pending(
+        client, state, d.DEFAULTS, datetime(2026, 12, 28, 14, 45, tzinfo=MSK),
+        orders=[{"order_id": "O1", "status": "ORDER_STATUS_CANCELED",
+                 "executed_quantity": "0"}],
+        orderbook_fn=lambda t: {"bids": [], "asks": []}, notify=False,
+    )
+    assert not state["pending"]
+    assert events and events[0]["event"] == "terminal"
+    assert events[0]["status"] == "ORDER_STATUS_CANCELED"
+    row = json.loads(d.JOURNAL.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert row["action"] == "autotrade" and row["status"] == "cancelled"
+
+
 def test_reconcile_pending_keeps_order_when_orderbook_side_is_empty():
     state = {
         "pending": {"O1": {

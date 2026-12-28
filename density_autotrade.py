@@ -1163,13 +1163,14 @@ def reconcile_pending(
         executed = num(order.get("executed_quantity"), 0.0) or 0.0
         qty = int(rec.get("quantity") or 0)
         terminal = status in {
-            "ORDER_STATUS_FILLED", "ORDER_STATUS_CANCELLED", "ORDER_STATUS_REJECTED",
-            "ORDER_STATUS_DISABLED", "ORDER_STATUS_EXPIRED",
+            "ORDER_STATUS_FILLED", "ORDER_STATUS_CANCELLED", "ORDER_STATUS_CANCELED",
+            "ORDER_STATUS_REJECTED", "ORDER_STATUS_DISABLED", "ORDER_STATUS_EXPIRED",
         }
         if executed > 0 and (status == "ORDER_STATUS_FILLED" or executed >= qty or terminal):
             filled_qty = int(round(min(executed, qty or executed)))
             if status not in {"ORDER_STATUS_FILLED", "ORDER_STATUS_CANCELLED",
-                              "ORDER_STATUS_REJECTED", "ORDER_STATUS_DISABLED"}:
+                              "ORDER_STATUS_CANCELED", "ORDER_STATUS_REJECTED",
+                              "ORDER_STATUS_DISABLED"}:
                 # Частично исполнена — снимаем остаток, чтобы не оставить
                 # незащищённый кусок.
                 try:
