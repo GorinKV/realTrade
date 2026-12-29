@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -270,6 +270,13 @@ class FakeSltpClient:
         self.placed.append({"order_id": oid, "symbol": symbol, "side": side, "qty": quantity, **kwargs})
         return {"order_id": oid, "status": "ORDER_STATUS_WATCHING"}
 
+    def place_order(self, symbol, side, quantity, **kwargs):
+        self._seq += 1
+        oid = f"EM{self._seq}"
+        self.placed.append({"order_id": oid, "symbol": symbol, "side": side,
+                            "qty": quantity, **kwargs})
+        return {"order_id": oid, "status": "ORDER_STATUS_FILLED"}
+
 
 def _state_pos_long():
     return {
@@ -322,6 +329,69 @@ def test_trailing_not_triggered_below_8_ticks():
     assert not any(e["event"].startswith("trailing") for e in events)
     assert state["positions"]["SBER@MISX"]["be_done"] is False
     assert c.placed == []
+
+
+# --- незащищённая позиция: стоп уже пробит -> закрываем по рынку ----------
+def _short_state_breached():
+    return {
+        "pending": {}, "positions": {"DOMRF@MISX": {
+            "symbol": "DOMRF@MISX", "ticker": "DOMRF", "direction": -1,
+            "entry": 2126.4, "stop": 2126.6, "target": 2124.2, "tick": 0.1,
+            "quantity": 2, "be_done": False,
+            "plan": {"setup": "density", "entry": 2126.4, "stop": 2126.6, "target": 2124.2},
+        }},
+        "last_cancel": {}, "entries_today": {},
+    }
+
+
+def test_manage_positions_emergency_closes_when_stop_breached(monkeypatch):
+    state = _short_state_breached()
+    pos = {"symbol": "DOMRF@MISX", "quantity": -2, "average_price": 2126.4,
+           "current_price": 2127.5}
+    c = FakeSltpClient(positions=[pos], orders=[], quote_last=2127.5)
+    monkeypatch.setattr(
+        d, "_place_density_protection",
+        lambda *a, **k: {"error": ["SL 2126.6 < last 2127.5 < TP 2124.2"], "sl": 2126.6, "tp": 2124.2},
+    )
+    now = datetime(2026, 12, 29, 10, 47, tzinfo=MSK)
+    events = d.manage_positions(c, state, d.DEFAULTS, now, positions=[pos], orders=[], notify=False)
+    assert any(e["event"] == "emergency_close" for e in events)
+    assert c.placed and c.placed[0]["side"] == "BUY"
+    assert c.placed[0]["order_type"] == "ORDER_TYPE_MARKET"
+    assert c.placed[0]["qty"] == 2
+    rec = state["positions"]["DOMRF@MISX"]
+    assert rec["emergency_close_order_id"] == c.placed[0]["order_id"]
+    # В пределах 2 минут повторную рыночную заявку не дублируем.
+    events2 = d.manage_positions(
+        c, state, d.DEFAULTS, now + timedelta(seconds=60),
+        positions=[pos], orders=[], notify=False,
+    )
+    assert any(e["event"] == "emergency_close_pending" for e in events2)
+    assert len(c.placed) == 1
+
+
+def test_open_position_emergency_closes_when_stop_breached(monkeypatch):
+    state = {"pending": {}, "positions": {}, "last_cancel": {}, "entries_today": {}}
+    pos = {"symbol": "DOMRF@MISX", "quantity": -2, "average_price": 2126.4,
+           "current_price": 2127.5}
+    c = FakeSltpClient(positions=[pos], orders=[], quote_last=2127.5)
+    monkeypatch.setattr(
+        d, "_place_density_protection",
+        lambda *a, **k: {"error": ["геометрия: TP 2124.2 < last 2127.5 < SL 2126.6"]},
+    )
+    pending = {
+        "order_id": "O1", "symbol": "DOMRF@MISX", "ticker": "DOMRF",
+        "direction": -1, "quantity": 2, "entry": 2126.4, "stop": 2126.6,
+        "tick": 0.1, "cluster": None,
+    }
+    rec = d.open_position(
+        c, state, pending, 2, datetime(2026, 12, 29, 10, 47, tzinfo=MSK),
+        d.DEFAULTS, notify=False,
+    )
+    assert rec["emergency_close_order_id"] == c.placed[0]["order_id"]
+    assert c.placed[0]["side"] == "BUY" and c.placed[0]["order_type"] == "ORDER_TYPE_MARKET"
+    rows = [json.loads(x) for x in d.JOURNAL.read_text(encoding="utf-8").strip().splitlines()]
+    assert any(r["status"] == "emergency_close" for r in rows)
 
 
 # --- отмена заявки при ушедшей плотности ------------------------------------

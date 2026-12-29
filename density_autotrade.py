@@ -1047,6 +1047,45 @@ def _position_entry(client: FinamClient, symbol: str, fallback: float) -> float:
     return float(fallback or 0.0)
 
 
+def _last_price(client: FinamClient, symbol: str) -> float | None:
+    try:
+        last = num(client.quote(symbol).get("last"))
+        return float(last) if last and last > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _stop_breached(stop: float, last: float | None, short: bool) -> bool:
+    """Цена уже за стопом: SL/TP с исходной геометрией поставить нельзя."""
+    if not stop or last is None or last <= 0:
+        return False
+    return last >= stop if short else last <= stop
+
+
+def _emergency_close_position(
+    client: FinamClient,
+    symbol: str,
+    short: bool,
+    quantity: int,
+    reason: str,
+) -> dict:
+    """Аварийно закрыть незащищённую позицию по рынку."""
+    side = "BUY" if short else "SELL"
+    try:
+        order = client.place_order(
+            symbol, side, int(quantity), order_type="ORDER_TYPE_MARKET",
+            comment=f"density emergency close: {reason}"[:128],
+        )
+        return {
+            "order_id": order.get("order_id"),
+            "status": order.get("status"),
+            "side": side,
+            "quantity": int(quantity),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def open_position(
     client: FinamClient,
     state: dict,
@@ -1075,6 +1114,13 @@ def open_position(
         client, symbol, short, quantity, stop, target, tick, now,
         "density setup SL/TP", cfg=cfg,
     )
+    emergency = None
+    if prot.get("error") and _stop_breached(stop, _last_price(client, symbol), short):
+        # Цена уже пробила стоп, пока заявка исполнялась: SL/TP с исходной
+        # геометрией не встанет, поэтому не оставляем позицию без защиты.
+        emergency = _emergency_close_position(
+            client, symbol, short, quantity, "стоп пробит сразу после входа",
+        )
     rec = {
         "symbol": symbol,
         "ticker": ticker,
@@ -1102,6 +1148,11 @@ def open_position(
     }
     if prot.get("error"):
         rec["sltp_error"] = prot.get("error")
+    if emergency is not None:
+        rec["emergency_close"] = emergency
+        if emergency.get("order_id"):
+            rec["emergency_close_order_id"] = emergency["order_id"]
+            rec["emergency_close_at"] = now.isoformat()
     state.setdefault("positions", {})[symbol] = rec
     _journal({
         "ts": now.isoformat(),
@@ -1117,7 +1168,16 @@ def open_position(
         "target": target,
         "plan": rec["plan"],
         "sltp": prot,
+        "emergency_close": emergency,
     })
+    if emergency is not None:
+        _journal({
+            "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
+            "status": "emergency_close", "symbol": symbol, "ticker": ticker,
+            "direction": direction, "quantity": quantity, "entry": entry,
+            "stop": stop, "reason": "стоп пробит сразу после входа",
+            "order": emergency,
+        })
     if notify:
         msg = (
             f"📈 Сетап плотностей: исполнена заявка {ticker} "
@@ -1126,6 +1186,12 @@ def open_position(
         )
         if prot.get("error"):
             msg += f"\n⚠️ Защита не выставлена: {prot['error']}"
+        if emergency is not None:
+            if emergency.get("order_id"):
+                msg += (f"\n🚨 Стоп пробит сразу после входа — позиция закрыта "
+                        f"по рынку (заявка {emergency.get('order_id')})")
+            else:
+                msg += f"\n🚨 Не удалось закрыть позицию по рынку: {emergency.get('error')}"
         _notify(msg, cfg)
     return rec
 
@@ -1420,18 +1486,84 @@ def manage_positions(
             if int(num(s.get("quantity_sl"), 0.0) or 0) > 0:
                 have += int(num(s.get("quantity_sl"), 0.0) or 0)
         if have < volume:
+            stop = float(rec.get("stop") or 0.0)
             prot = _place_density_protection(
-                client, symbol, short, volume - have, float(rec.get("stop") or 0.0),
+                client, symbol, short, volume - have, stop,
                 float(rec.get("target") or 0.0), tick, now, "density setup top-up SL/TP",
                 cfg=cfg,
             )
             if prot.get("order_id"):
                 rec["sltp_order_id"] = prot.get("order_id")
                 rec.pop("sltp_error", None)
+                rec.pop("sltp_notified_error", None)
+                rec.pop("emergency_close", None)
+                rec.pop("emergency_close_order_id", None)
+                rec.pop("emergency_close_at", None)
                 events.append({"symbol": symbol, "event": "protection_topup"})
             else:
                 rec["sltp_error"] = prot.get("error")
-                events.append({"symbol": symbol, "event": "protection_error"})
+                if _stop_breached(stop, last, short):
+                    # Позиция без защиты и цена уже за стопом — закрываем
+                    # по рынку. Повторную заявку шлём не чаще раза в 2 минуты.
+                    retry = True
+                    at = rec.get("emergency_close_at")
+                    if rec.get("emergency_close_order_id") and at:
+                        try:
+                            retry = (
+                                now - datetime.fromisoformat(str(at))
+                            ).total_seconds() >= 120
+                        except Exception:  # noqa: BLE001
+                            retry = True
+                    if retry:
+                        em = _emergency_close_position(
+                            client, symbol, short, volume,
+                            "защита не встала, стоп пробит",
+                        )
+                        rec["emergency_close"] = em
+                        if em.get("order_id"):
+                            rec["emergency_close_order_id"] = em["order_id"]
+                            rec["emergency_close_at"] = now.isoformat()
+                        _journal({
+                            "ts": now.isoformat(), "action": "autotrade",
+                            "strategy": "density", "status": "emergency_close",
+                            "symbol": symbol, "ticker": ticker,
+                            "direction": direction, "quantity": volume,
+                            "entry": entry, "stop": stop, "last": last,
+                            "reason": "защита не встала, стоп пробит",
+                            "sltp_error": prot.get("error"), "order": em,
+                        })
+                        events.append({
+                            "symbol": symbol, "event": "emergency_close",
+                            "order": em,
+                        })
+                        if notify:
+                            if em.get("order_id"):
+                                _notify(
+                                    f"🚨 Сетап плотностей: {ticker} без защиты, "
+                                    f"стоп {stop} пробит (last {last}) — закрываю "
+                                    f"по рынку {volume} шт (заявка {em.get('order_id')})",
+                                    cfg,
+                                )
+                            else:
+                                _notify(
+                                    f"🚨 Сетап плотностей: {ticker} без защиты, "
+                                    f"стоп {stop} пробит (last {last}), закрыть "
+                                    f"по рынку не удалось: {em.get('error')}", cfg,
+                                )
+                    else:
+                        events.append({
+                            "symbol": symbol, "event": "emergency_close_pending",
+                        })
+                else:
+                    err_text = str(prot.get("error"))
+                    if notify and rec.get("sltp_notified_error") != err_text:
+                        _notify(
+                            f"⚠️ Сетап плотностей: у {ticker} не встала защита "
+                            f"({prot.get('error')}), повторим на следующем скане",
+                            cfg,
+                        )
+                    rec["sltp_notified_error"] = err_text
+                    events.append({"symbol": symbol, "event": "protection_error"})
     return events
 
 
