@@ -60,15 +60,21 @@ DEFAULTS: dict = {
     # Вселенная: ликвидные акции TQBR (средний дневной оборот / сегодняшний).
     "min_avg_turnover_rub": 5_000_000.0,
     "min_today_turnover_rub": 1_000_000.0,
+    "universe_top_n": 150,
     "min_price": 1.0,
     "use_universe_history_cache": True,
     # Кластер плотности.
     "density_chain_ratio": 0.5,
-    "min_density_ratio": 3.0,
+    "min_density_ratio": 5.0,
     "full_density_ratio": 15.0,
-    "min_cluster_value_rub": 150_000.0,
+    "min_cluster_value_rub": 1_000_000.0,
     "full_cluster_value_rub": 5_000_000.0,
-    "small_density_ratio": 3.0,
+    "min_cluster_levels": 2,
+    "small_density_ratio": 5.0,
+    # Глубина стакана и зона поиска плотности в шагах цены от last.
+    "orderbook_depth": 40,
+    "density_min_distance_ticks": 20,
+    "density_max_distance_ticks": 39,
     "entry_offset_ticks": 1,
     "small_density_offset_ticks": 2,
     "stop_offset_ticks": 1,
@@ -679,6 +685,46 @@ def build_universe(rows: list[dict], cfg: dict, now: datetime, equity: float = 0
         if budget > 0 and last * lotsize > budget + 1e-6:
             continue  # на 10% депозита не хватит даже один лот
         out.append(row)
+    top_n = int(cfg.get("universe_top_n", 0) or 0)
+    if top_n > 0 and len(out) > top_n:
+        out.sort(
+            key=lambda r: _fnum(r.get("VALTODAY_RUR")) or _fnum(r.get("VALTODAY")) or 0.0,
+            reverse=True,
+        )
+        out = out[:top_n]
+    return out
+
+
+def filter_levels_by_distance(
+    levels: list[dict] | None,
+    tick: float,
+    side: str,
+    last: float,
+    min_ticks: int,
+    max_ticks: int,
+) -> list[dict]:
+    """Оставить уровни стакана в заданной зоне шагов от last.
+
+    Для бидов расстояние считается вниз от last, для асков — вверх.
+    0/0 — фильтр выключен.
+    """
+    if not levels:
+        return []
+    if min_ticks <= 0 and max_ticks <= 0:
+        return list(levels)
+    if tick <= 0 or last <= 0:
+        return []
+    out: list[dict] = []
+    for lv in levels:
+        price = _fnum(lv.get("price"))
+        if price <= 0:
+            continue
+        dist = (last - price) / tick if side == "bids" else (price - last) / tick
+        k = int(round(dist))
+        lo_ok = k >= min_ticks if min_ticks > 0 else True
+        hi_ok = k <= max_ticks if max_ticks > 0 else True
+        if lo_ok and hi_ok:
+            out.append(lv)
     return out
 
 
@@ -695,39 +741,54 @@ def book_candidates(
         return []
     bids = ob.get("bids") or []
     asks = ob.get("asks") or []
+    last = _fnum(row.get("LAST"))
     mp_bids, _ = _side_map(bids, tick)
     mp_asks, _ = _side_map(asks, tick)
     avg_qty = _book_avg_qty(mp_bids, mp_asks)
     if avg_qty <= 0:
         return []
+    min_dist = int(cfg.get("density_min_distance_ticks", 0) or 0)
+    max_dist = int(cfg.get("density_max_distance_ticks", 0) or 0)
+    min_levels = max(1, int(cfg.get("min_cluster_levels", 1) or 1))
     out: list[dict] = []
     for side, levels in (("bids", bids), ("asks", asks)):
+        zone = filter_levels_by_distance(
+            levels, tick, side, last, min_dist, max_dist,
+        )
         cluster = detect_cluster(
-            levels, tick, side=side, avg_qty=avg_qty,
+            zone, tick, side=side, avg_qty=avg_qty,
             chain_ratio=float(cfg["density_chain_ratio"]),
             min_density_ratio=float(cfg["min_density_ratio"]),
             lotsize=lotsize,
         )
         if not cluster:
             continue
+        if int(cluster.get("level_count") or 0) < min_levels:
+            continue
         small_front = find_small_density_in_front(
-            levels, tick, side, cluster, avg_qty=avg_qty,
+            zone, tick, side, cluster, avg_qty=avg_qty,
             min_ratio=float(cfg["small_density_ratio"]),
         )
         plan = build_plan(side, cluster, tick, small_front, cfg)
+        anchor_dist = (
+            round((last - float(cluster["anchor_price"])) / tick)
+            if side == "bids" else
+            round((float(cluster["anchor_price"]) - last) / tick)
+        ) if last > 0 and tick > 0 else None
         out.append({
             "ticker": str(ticker).upper(),
             "name": row.get("SHORTNAME") or str(ticker).upper(),
             "side": side,
             "direction": plan["direction"],
             "order_side": plan["order_side"],
-            "last": _fnum(row.get("LAST")),
+            "last": last,
             "tick": tick,
             "lotsize": lotsize,
             "value_rub": cluster["value_rub"],
             "total_qty": cluster["total_qty"],
             "total_ratio": cluster["total_ratio"],
             "anchor_ratio": cluster["anchor_ratio"],
+            "anchor_distance_ticks": anchor_dist,
             "volume_rub": cluster["value_rub"],
             "plan": plan,
             "cluster": plan["cluster"],
@@ -738,7 +799,8 @@ def book_candidates(
 
 
 def _fetch_orderbooks(tickers: list[str], cfg: dict, orderbook_fn=None) -> dict[str, dict]:
-    fn = orderbook_fn or (lambda t: marketdata.orderbook(t, depth=20))
+    depth = int(cfg.get("orderbook_depth", 40) or 40)
+    fn = orderbook_fn or (lambda t: marketdata.orderbook(t, depth=depth))
     out: dict[str, dict] = {}
     if orderbook_fn is not None:
         for t in tickers:
@@ -1275,7 +1337,10 @@ def reconcile_pending(
         ticker = rec.get("ticker") or str(rec.get("symbol") or "").split("@")[0]
         ob = None
         try:
-            ob = (orderbook_fn(ticker) if orderbook_fn else marketdata.orderbook(ticker, depth=20))
+            ob = (
+                orderbook_fn(ticker) if orderbook_fn else
+                marketdata.orderbook(ticker, depth=int(cfg.get("orderbook_depth", 40) or 40))
+            )
         except Exception:  # noqa: BLE001
             ob = None
         if not ob:

@@ -673,3 +673,67 @@ def test_pretrade_allows_margin_and_skips_depth_when_configured(monkeypatch):
     v_density = pt.preflight(C(), "SBER", "BUY", 30, 100.0,
                              cfg={**cfg, "allow_margin": True, "check_depth": False}, now=now)
     assert v_density.ok, [c.detail for c in v_density.failures]
+
+
+# --- ужесточённые критерии 29.12: топ-150, зона 20–39 шагов, ≥2 уровней ---
+def test_filter_levels_by_distance_long_and_short():
+    tick = 0.01
+    last = 100.0
+    bids = [_lvl(round(last - k * tick, 2), 100) for k in range(0, 46)]
+    asks = [_lvl(round(last + k * tick, 2), 100) for k in range(0, 46)]
+    zb = d.filter_levels_by_distance(bids, tick, "bids", last, 20, 39)
+    za = d.filter_levels_by_distance(asks, tick, "asks", last, 20, 39)
+    assert len(zb) == 20 and len(za) == 20
+    assert min(last - lv["price"] for lv in zb) >= 20 * tick - 1e-9
+    assert max(last - lv["price"] for lv in zb) <= 39 * tick + 1e-9
+    assert min(lv["price"] - last for lv in za) >= 20 * tick - 1e-9
+    assert max(lv["price"] - last for lv in za) <= 39 * tick + 1e-9
+    # 0/0 — фильтр выключен.
+    assert len(d.filter_levels_by_distance(bids, tick, "bids", last, 0, 0)) == len(bids)
+
+
+def _book_row(last=100.0):
+    return {"SECID": "TEST", "SHORTNAME": "Test", "MINSTEP": 0.01,
+            "LOTSIZE": 1, "LAST": last}
+
+
+def test_book_candidates_only_zone_20_39_ticks_and_min_two_levels():
+    cfg = dict(d.DEFAULTS)
+    tick = 0.01
+    # Много мелких уровней для средней величины.
+    small_bids = [_lvl(round(100.0 - k * tick, 2), 10) for k in range(1, 19)]
+    # Кластер в 25–26 шагах: 2 уровня, якорь 5000.
+    zone_bids = [_lvl(99.75, 6000), _lvl(99.74, 5000)]
+    ob = {"bids": small_bids + zone_bids, "asks": []}
+    cands = d.book_candidates("TEST", _book_row(), ob, cfg)
+    assert len(cands) == 1
+    c = cands[0]
+    assert c["side"] == "bids" and c["cluster"]["level_count"] == 2
+    assert c["anchor_distance_ticks"] == 25
+    assert c["total_ratio"] >= cfg["min_density_ratio"]
+    assert c["value_rub"] >= cfg["min_cluster_value_rub"]
+
+    # Тот же кластер в 5–6 шагах от last — вне зоны 20–39, не берём.
+    near_bids = [_lvl(99.95, 6000), _lvl(99.94, 5000)] + [
+        _lvl(round(100.0 - k * tick, 2), 10) for k in range(7, 19)
+    ]
+    assert d.book_candidates("TEST", _book_row(), {"bids": near_bids, "asks": []}, cfg) == []
+
+    # Одиночный уровень в зоне (level_count=1) отсекается min_cluster_levels=2.
+    single_bids = small_bids + [_lvl(99.75, 6000)]
+    assert d.book_candidates("TEST", _book_row(), {"bids": single_bids, "asks": []}, cfg) == []
+
+
+def test_build_universe_takes_top_n_by_turnover(monkeypatch):
+    monkeypatch.setattr(d, "_avg_turnover_map", lambda *a, **k: {})
+    cfg = dict(d.DEFAULTS)
+    cfg["universe_top_n"] = 2
+    rows = []
+    for ticker, turnover in (("AAA", 100_000_000), ("BBB", 50_000_000),
+                             ("CCC", 30_000_000), ("DDD", 10_000_000)):
+        rows.append({
+            "SECID": ticker, "SECTYPE": "1", "MINSTEP": 0.01, "LOTSIZE": 1,
+            "LAST": 100.0, "TRADINGSTATUS": "T", "VALTODAY_RUR": turnover,
+        })
+    out = d.build_universe(rows, cfg, datetime(2026, 12, 29, 12, 0, tzinfo=MSK), equity=100_000)
+    assert [r["SECID"] for r in out] == ["AAA", "BBB"]
