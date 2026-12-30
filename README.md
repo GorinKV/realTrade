@@ -40,6 +40,7 @@
 | `generate_analysis_report.py` | Часовой отчёт: портфель Финама, защита SL/TP, кандидаты, поток; Markdown + Telegram |
 | `evening_report.py` | Отчёты по счёту (МСК): 06:50 «Утренний» — итоги прошлого дня, 18:55 «Промежуточный» — основная сессия до вечерней, 23:55 «Полный за день» — вместе с вечерней; открытые позиции с днями в позиции, закрытые (FIFO), комиссия — факт из `/transactions`; Markdown + Telegram |
 | `trade_journal.py` | Журнал состоявшихся сделок (cron 00:05, после полного отчёта за день): FIFO-пары, сетап, комиссия, net; `/opt/app/scripts/analysis/trade_journal.csv` и `.md` |
+| `period_report.py` | Периодические отчёты по закрытым сделкам Finam за неделю/месяц/год (FIFO, фактические комиссии); `/opt/app/scripts/analysis/report_week.md`, `report_month.md`, `report_year_<год>.md`; `--telegram` |
 | `trade_metrics.py` | Метрики Пантеона (cron 1 мин, flock): equity/кэш/PnL/позиции/заявки, доступность Finam и ATR-отчёта, свежесть cron-задач → `/srv/pantheon/metrics/trade.prom` |
 | `autotrade.py` | Правило автоторговли: до 50 сделок в день, нагрузка <95% → сделки на 10% депозита |
 | `trailing.py` | Трейлинг-стоп: подтягивает SL за лучшей ценой с отступом в пунктах (0.3 = 30 пп) и шагом сдвига, вниз не двигает |

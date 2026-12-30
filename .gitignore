@@ -20,3 +20,4 @@ density_universe_cache.json
 density_scan_latest.json
 density_autotrade.cron.log
 market_filters_cache.json
+period_report.cron.log
