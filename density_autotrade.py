@@ -57,7 +57,7 @@ DEFAULTS: dict = {
     "max_orders_active": 12,
     "max_total_exposure_pct": 120.0,
     "max_new_per_scan": 12,
-    "min_score": 35.0,
+    "min_score": 50.0,
     # Вселенная: ликвидные акции TQBR (средний дневной оборот / сегодняшний).
     "min_avg_turnover_rub": 5_000_000.0,
     "min_today_turnover_rub": 1_000_000.0,
