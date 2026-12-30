@@ -676,19 +676,19 @@ def test_pretrade_allows_margin_and_skips_depth_when_configured(monkeypatch):
     assert v_density.ok, [c.detail for c in v_density.failures]
 
 
-# --- ужесточённые критерии 29.12: топ-150, зона 20–39 шагов, ≥2 уровней ---
+# --- критерии 30.12: топ-150, зона 5–35 шагов, одиночные уровни разрешены и приоритетнее ---
 def test_filter_levels_by_distance_long_and_short():
     tick = 0.01
     last = 100.0
     bids = [_lvl(round(last - k * tick, 2), 100) for k in range(0, 46)]
     asks = [_lvl(round(last + k * tick, 2), 100) for k in range(0, 46)]
-    zb = d.filter_levels_by_distance(bids, tick, "bids", last, 20, 39)
-    za = d.filter_levels_by_distance(asks, tick, "asks", last, 20, 39)
-    assert len(zb) == 20 and len(za) == 20
-    assert min(last - lv["price"] for lv in zb) >= 20 * tick - 1e-9
-    assert max(last - lv["price"] for lv in zb) <= 39 * tick + 1e-9
-    assert min(lv["price"] - last for lv in za) >= 20 * tick - 1e-9
-    assert max(lv["price"] - last for lv in za) <= 39 * tick + 1e-9
+    zb = d.filter_levels_by_distance(bids, tick, "bids", last, 5, 35)
+    za = d.filter_levels_by_distance(asks, tick, "asks", last, 5, 35)
+    assert len(zb) == 31 and len(za) == 31
+    assert min(last - lv["price"] for lv in zb) >= 5 * tick - 1e-9
+    assert max(last - lv["price"] for lv in zb) <= 35 * tick + 1e-9
+    assert min(lv["price"] - last for lv in za) >= 5 * tick - 1e-9
+    assert max(lv["price"] - last for lv in za) <= 35 * tick + 1e-9
     # 0/0 — фильтр выключен.
     assert len(d.filter_levels_by_distance(bids, tick, "bids", last, 0, 0)) == len(bids)
 
@@ -698,12 +698,12 @@ def _book_row(last=100.0):
             "LOTSIZE": 1, "LAST": last}
 
 
-def test_book_candidates_only_zone_20_39_ticks_and_min_two_levels():
+def test_book_candidates_only_zone_5_35_ticks_and_single_levels():
     cfg = dict(d.DEFAULTS)
     tick = 0.01
     # Много мелких уровней для средней величины.
-    small_bids = [_lvl(round(100.0 - k * tick, 2), 10) for k in range(1, 19)]
-    # Кластер в 25–26 шагах: 2 уровня, якорь 5000.
+    small_bids = [_lvl(round(100.0 - k * tick, 2), 10) for k in range(5, 21)]
+    # Кластер в 25–26 шагах: 2 уровня, якорь 6000.
     zone_bids = [_lvl(99.75, 6000), _lvl(99.74, 5000)]
     ob = {"bids": small_bids + zone_bids, "asks": []}
     cands = d.book_candidates("TEST", _book_row(), ob, cfg)
@@ -714,15 +714,39 @@ def test_book_candidates_only_zone_20_39_ticks_and_min_two_levels():
     assert c["total_ratio"] >= cfg["min_density_ratio"]
     assert c["value_rub"] >= cfg["min_cluster_value_rub"]
 
-    # Тот же кластер в 5–6 шагах от last — вне зоны 20–39, не берём.
-    near_bids = [_lvl(99.95, 6000), _lvl(99.94, 5000)] + [
-        _lvl(round(100.0 - k * tick, 2), 10) for k in range(7, 19)
+    # Кластер в 3–4 шагах от last — ближе зоны 5–35, не берём.
+    near_bids = [_lvl(99.97, 6000), _lvl(99.96, 5000)] + [
+        _lvl(round(100.0 - k * tick, 2), 10) for k in range(5, 21)
     ]
     assert d.book_candidates("TEST", _book_row(), {"bids": near_bids, "asks": []}, cfg) == []
 
-    # Одиночный уровень в зоне (level_count=1) отсекается min_cluster_levels=2.
-    single_bids = small_bids + [_lvl(99.75, 6000)]
-    assert d.book_candidates("TEST", _book_row(), {"bids": single_bids, "asks": []}, cfg) == []
+    # Одиночный уровень в зоне (level_count=1) принимается.
+    single_bids = small_bids + [_lvl(99.90, 6000)]
+    cands_single = d.book_candidates("TEST", _book_row(), {"bids": single_bids, "asks": []}, cfg)
+    assert len(cands_single) == 1
+    assert cands_single[0]["cluster"]["level_count"] == 1
+    assert cands_single[0]["anchor_distance_ticks"] == 10
+
+    # Одиночный уровень за зоной (40 шагов) не берём.
+    far_bids = small_bids + [_lvl(99.60, 6000)]
+    assert d.book_candidates("TEST", _book_row(), {"bids": far_bids, "asks": []}, cfg) == []
+
+
+def test_single_level_candidate_scores_higher_than_cluster():
+    cfg = dict(d.DEFAULTS)
+
+    def cand(levels):
+        return {
+            "ticker": "TEST", "side": "bids", "value_rub": 3_000_000.0,
+            "total_ratio": 10.0, "plan": {"direction": 1},
+            "cluster": {"level_count": levels},
+        }
+
+    single = d.score_candidate(cand(1), atr_ticks=10.0, h1=None, d1=None, cfg=cfg)
+    cluster = d.score_candidate(cand(2), atr_ticks=10.0, h1=None, d1=None, cfg=cfg)
+    assert single["score"] > cluster["score"]
+    assert single["score_parts"]["single_level_bonus_pct"] == cfg["single_level_bonus_pct"]
+    assert cluster["score_parts"]["single_level_bonus_pct"] == 0.0
 
 
 def test_build_universe_takes_top_n_by_turnover(monkeypatch):

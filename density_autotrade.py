@@ -70,12 +70,15 @@ DEFAULTS: dict = {
     "full_density_ratio": 15.0,
     "min_cluster_value_rub": 1_000_000.0,
     "full_cluster_value_rub": 5_000_000.0,
-    "min_cluster_levels": 2,
+    "min_cluster_levels": 1,
+    # Одиночные плотности приоритетнее цепочек из нескольких уровней.
+    "prefer_single_levels": True,
+    "single_level_bonus_pct": 10.0,
     "small_density_ratio": 5.0,
     # Глубина стакана и зона поиска плотности в шагах цены от last.
     "orderbook_depth": 40,
-    "density_min_distance_ticks": 20,
-    "density_max_distance_ticks": 39,
+    "density_min_distance_ticks": 5,
+    "density_max_distance_ticks": 35,
     "entry_offset_ticks": 1,
     "small_density_offset_ticks": 2,
     "stop_offset_ticks": 1,
@@ -572,6 +575,13 @@ def score_candidate(
         + weights["atr"] * atr_s
         + weights["context"] * ctx_s
     ) / wsum
+    level_count = int((cand.get("cluster") or {}).get("level_count") or 0)
+    single_bonus = (
+        float(cfg.get("single_level_bonus_pct", 0.0))
+        if bool(cfg.get("prefer_single_levels", False)) and level_count == 1
+        else 0.0
+    )
+    total = min(100.0, total * (1.0 + single_bonus / 100.0))
     return {
         **cand,
         "score": round(total, 2),
@@ -583,6 +593,7 @@ def score_candidate(
             "rel_volume": round(rel_s, 3),
             "atr": round(atr_s, 3),
             "context": round(ctx_s, 3),
+            "single_level_bonus_pct": single_bonus,
         },
     }
 
