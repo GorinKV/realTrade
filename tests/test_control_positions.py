@@ -113,7 +113,7 @@ def test_place_stops_tops_up_partial_coverage():
     control_positions.place_stops_for_unprotected(client)
     assert len(client.placed) == 1
     assert client.placed[0]["quantity"] == 10
-    assert client.placed[0]["sl"] == 94.525  # min(100, 95) * (1 - 0.005)
+    assert client.placed[0]["sl"] == 94.52  # min(100, 95) * (1 - 0.005), шаг 0.01
     assert "top-up 10/40" in client.placed[0]["comment"]
 
 
@@ -164,7 +164,7 @@ def test_place_stops_does_not_duplicate_existing_take_profit():
     )
     control_positions.place_stops_for_unprotected(client)
     assert len(client.placed) == 1
-    assert client.placed[0]["sl"] == 94.525
+    assert client.placed[0]["sl"] == 94.52
     assert client.placed[0]["tp"] is None
 
 
@@ -247,7 +247,7 @@ def test_trail_profit_above_3_uses_aggressive_stop():
     client = FakeClient(positions=[_pos("T@MISX", 4, 275.06, 285.0, 39.76)])
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
-    assert client.placed[0]["sl"] == 283.575  # 285.0 * (1 - 0.005)
+    assert client.placed[0]["sl"] == 283.58  # 285.0 * (1 - 0.005), шаг 0.01
     assert client.placed[0]["comment"].startswith("trail aggressive")
 
 
@@ -284,7 +284,7 @@ def test_trail_tightens_stop_when_moex_index_falls():
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
     # aggressive_trail 0.005, но индекс падает -> dist = min(0.005, 0.003) = 0.003
-    assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.003)
+    assert client.placed[0]["sl"] == 284.14  # 285 * 0.997, шаг 0.01
 
 
 def test_trail_classic_does_not_freeze_at_breakeven_when_moex_index_falls():
@@ -311,7 +311,7 @@ def test_trail_classic_does_not_freeze_at_breakeven_when_moex_index_falls():
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
     assert client.placed[0]["side"] == "SIDE_BUY"
-    assert client.placed[0]["sl"] == 98.9592
+    assert client.placed[0]["sl"] == 98.96
 
 
 def test_trail_not_tightened_when_moex_index_rises():
@@ -323,7 +323,7 @@ def test_trail_not_tightened_when_moex_index_rises():
     )
     control_positions.trail_longs(client)
     assert len(client.placed) == 1
-    assert client.placed[0]["sl"] == 285.0 * (1.0 - 0.005)
+    assert client.placed[0]["sl"] == 283.58
 
 
 # -- шорты: те же права, что у лонгов -----------------------------------------
@@ -399,7 +399,7 @@ def test_stop_placed_with_limit_price_below_sl():
     control_positions.place_stops_for_unprotected(client)
     assert len(client.placed) == 1
     p = client.placed[0]
-    sl = round(143.41 * (1.0 - 0.005), 4)  # незащищённый лонг: стоп от входа
+    sl = 142.69  # 143.41 * (1 - 0.005), выровнено по шагу 0.01
     frac = control_positions.SL_LIMIT_SLIPPAGE_FRAC
     raw = min(sl * (1 - frac), sl - 0.01)
     expected = math.floor(raw / 0.01 + 1e-9) * 0.01  # шаг бумаги 0.01
@@ -774,7 +774,7 @@ def test_unprotected_falls_back_to_emergency_when_plan_stop_above_price(monkeypa
     )
     client = FakeClient(positions=[_pos("T@MISX", 40, 100.0, 95.0, -200.0)])
     control_positions.place_stops_for_unprotected(client)
-    assert client.placed[0]["sl"] == 94.525
+    assert client.placed[0]["sl"] == 94.52
     assert "аварийный" in client.placed[0]["comment"]
 
 

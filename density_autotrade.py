@@ -30,11 +30,12 @@ import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import futures_rules
+import market_filters
 import marketdata
 import pretrade
 import screener
@@ -88,6 +89,21 @@ DEFAULTS: dict = {
     # Проверка плотности у активной заявки.
     "density_gone_ratio": 0.5,
     "reentry_cooldown_min": 10,
+    # Пауза после стопа (идея 2 владельца 29.12.2026): 30 минут по тикеру.
+    "pause_after_stop_min": 30.0,
+    # Дневной лимит убытка: после -2% equity новые входы до следующего дня.
+    "max_daily_loss_pct": 2.0,
+    # Корреляция: не более 2 позиций/заявок в одном секторе.
+    "max_positions_per_sector": 2,
+    "sector_limit_enabled": True,
+    # Дивидендный гэп: не входить, если отсечка в ближайшие 3 дня.
+    "dividend_guard_days": 3,
+    "dividend_filter_enabled": True,
+    # Улучшенный трейлинг после +8 шагов (BE): стоп подтягивается за лучшей
+    # ценой с отступом trail_gap_ticks, тейк не даёт сделке упереться в +28.
+    "trail_gap_ticks": 8,
+    "trail_step_ticks": 2,
+    "trail_min_improve_ticks": 2,
     # Веса эмпирического скоринга (сумма = 1).
     "w_abs_volume": 0.30,
     "w_rel_volume": 0.30,
@@ -913,6 +929,11 @@ def scan_market(
 # ---------------------------------------------------------------------------
 # Состояние, входы и проверка условий
 # ---------------------------------------------------------------------------
+# Провайдер метаданных (сектор/дивиденды) вынесен в переменную, чтобы тесты
+# могли подменить его без сети; боевой путь — T-Invest read-only через кэш.
+META_PROVIDER = market_filters.meta_for_tickers
+
+
 def load_state(path: Path | None = None) -> dict:
     path = path or STATE_FILE
     try:
@@ -926,6 +947,7 @@ def load_state(path: Path | None = None) -> dict:
     data.setdefault("last_cancel", {})
     data.setdefault("entries_today", {})
     data.setdefault("last_scan", {})
+    data.setdefault("last_stop", {})
     return data
 
 
@@ -937,7 +959,9 @@ def _today(now: datetime | None = None) -> str:
     return (now or datetime.now(MSK)).astimezone(MSK).date().isoformat()
 
 
-def entries_allowed(root_cfg: dict, cfg: dict, now: datetime | None = None) -> tuple[bool, str]:
+def entries_allowed(root_cfg: dict, cfg: dict, now: datetime | None = None,
+                    *, equity: float | None = None,
+                    daily_pnl: float | None = None) -> tuple[bool, str]:
     now = (now or datetime.now(MSK)).astimezone(MSK)
     if not cfg.get("enabled", True):
         return False, "сетап плотностей выключен"
@@ -949,9 +973,171 @@ def entries_allowed(root_cfg: dict, cfg: dict, now: datetime | None = None) -> t
     state, note = pretrade._session_state(now, root_cfg)
     if state != "main":
         return False, note
+    late, late_note = pretrade.late_entry_block(now, root_cfg)
+    if late:
+        return False, late_note
+    limit_pct = float(cfg.get("max_daily_loss_pct", 2.0) or 0.0)
+    if limit_pct > 0 and equity and equity > 0 and daily_pnl is not None:
+        limit_rub = equity * limit_pct / 100.0
+        if daily_pnl <= -limit_rub:
+            return False, (f"дневной лимит убытка: {daily_pnl:+.2f} ₽ "
+                           f"≤ −{limit_rub:.2f} ₽ ({limit_pct:g}% equity)")
     if not is_trading_day(now):
         return False, "MOEX ISS: сегодня торгов нет (праздник/выходной)"
     return True, "входы разрешены"
+
+
+def _parse_ts_msk(value) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(MSK)
+
+
+def extract_stop_times(orders: list[dict] | None, now: datetime | None = None) -> dict[str, str]:
+    """Тикер -> время последнего сработавшего SL сегодня (MSK ISO).
+
+    Finam отдаёт SLTP-заявки со статусом ORDER_STATUS_SL_EXECUTED; время
+    срабатывания — withdraw_at (accept_at — когда стоп поставили).
+    """
+    now_msk = (now or datetime.now(MSK)).astimezone(MSK)
+    out: dict[str, datetime] = {}
+    for o in orders or []:
+        status = str(o.get("status") or "")
+        if "SL_EXECUTED" not in status:
+            continue
+        sltp = o.get("sltp_order") or {}
+        body = o.get("order") or {}
+        sym = sltp.get("symbol") or body.get("symbol") or ""
+        if not sym:
+            continue
+        ts = (_parse_ts_msk(o.get("withdraw_at"))
+              or _parse_ts_msk(o.get("transact_at"))
+              or _parse_ts_msk(o.get("accept_at")))
+        if not ts or ts.date() != now_msk.date():
+            continue
+        if ts > now_msk + timedelta(minutes=1):
+            continue
+        ticker = str(sym).split("@")[0].upper()
+        if ticker not in out or ts > out[ticker]:
+            out[ticker] = ts
+    return {k: v.isoformat() for k, v in out.items()}
+
+
+def record_stop_times(state: dict, orders: list[dict] | None, now: datetime) -> dict[str, str]:
+    """Записать сегодняшние стопы в state['last_stop'] для паузы на входы."""
+    stops = extract_stop_times(orders, now)
+    bucket = state.setdefault("last_stop", {})
+    for ticker, iso in stops.items():
+        old = bucket.get(ticker)
+        if not old or str(iso) > str(old):
+            bucket[ticker] = iso
+    # чистим записи старше двух дней
+    cutoff = now.astimezone(MSK).date() - timedelta(days=2)
+    for ticker in list(bucket):
+        ts = _parse_ts_msk(bucket.get(ticker))
+        if ts is None or ts.date() < cutoff:
+            bucket.pop(ticker, None)
+    return bucket
+
+
+def stop_cooldown_left(state: dict, ticker: str, now: datetime, pause_min: float) -> float:
+    """Сколько минут ещё действует пауза после стопа (0 — можно входить)."""
+    if pause_min <= 0:
+        return 0.0
+    raw = (state.get("last_stop") or {}).get(str(ticker).upper())
+    ts = _parse_ts_msk(raw) if raw else None
+    if ts is None:
+        return 0.0
+    elapsed = (now.astimezone(MSK) - ts).total_seconds() / 60.0
+    left = pause_min - elapsed
+    return max(0.0, left)
+
+
+def _daily_realized_pnl(client: FinamClient, now: datetime) -> float | None:
+    """Реализованный PnL по сделкам Finam за сегодня (FIFO, без комиссии).
+
+    None — если API сделок недоступен: фильтр не блокирует торговлю вслепую.
+    """
+    try:
+        import evening_report as er
+        now_msk = now.astimezone(MSK)
+        start = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
+        raw = er.drop_repo(er._fetch_range(client, start, now_msk))
+        seen: set[str] = set()
+        trades = []
+        for item in raw:
+            trade_id = item.get("trade_id")
+            if trade_id:
+                if trade_id in seen:
+                    continue
+                seen.add(trade_id)
+            ts = _parse_ts_msk(item.get("timestamp"))
+            qty = num(item.get("size"))
+            price = num(item.get("price"))
+            if not ts or not qty or not price:
+                continue
+            trades.append({
+                "ts": ts,
+                "symbol": norm_symbol(item.get("symbol") or ""),
+                "side": (item.get("side") or "").replace("SIDE_", ""),
+                "qty": float(qty),
+                "price": float(price),
+                "order_id": item.get("order_id"),
+            })
+        trades.sort(key=lambda t: t["ts"])
+        _, closed = er.match_fifo(trades)
+        return round(sum(
+            float(c.get("pnl") or 0.0) for c in closed
+            if c.get("exit_ts") and c["exit_ts"].date() == now_msk.date()
+        ), 2)
+    except Exception:  # noqa: BLE001 - данные могут быть недоступны
+        return None
+
+
+def _active_entry_tickers(state: dict, positions: list[dict], active_orders: list[dict]) -> set[str]:
+    """Тикеры открытых позиций и активных входных заявок (без SL/TP)."""
+    tickers: set[str] = set()
+    for rec in (state.get("positions") or {}).values():
+        if rec.get("ticker"):
+            tickers.add(str(rec["ticker"]).upper())
+    for rec in (state.get("pending") or {}).values():
+        if rec.get("ticker"):
+            tickers.add(str(rec["ticker"]).upper())
+    for p in positions or []:
+        if num(p.get("quantity"), 0.0):
+            tickers.add(str(p.get("symbol") or "").split("@")[0].upper())
+    for o in active_orders or []:
+        if o.get("sltp_order"):
+            continue
+        body = o.get("order") or {}
+        sym = body.get("symbol")
+        if sym and o.get("status") in {"ORDER_STATUS_NEW", "ORDER_STATUS_PARTIALLY_FILLED",
+                                       "ORDER_STATUS_PENDING"}:
+            tickers.add(str(sym).split("@")[0].upper())
+    tickers.discard("")
+    return tickers
+
+
+def _sector_counts(state: dict, positions: list[dict], active_orders: list[dict],
+                   meta: dict[str, dict], meta_fn=None, now: datetime | None = None) -> dict[str, int]:
+    """Сколько позиций/активных входов уже приходится на каждый сектор."""
+    tickers = _active_entry_tickers(state, positions, active_orders)
+    missing = [t for t in tickers if t not in meta]
+    if missing and meta_fn is not None:
+        try:
+            meta.update(meta_fn(sorted(missing), now) or {})
+        except Exception:  # noqa: BLE001
+            pass
+    counts: dict[str, int] = {}
+    for ticker in tickers:
+        sector = str((meta.get(ticker) or {}).get("sector") or "").strip().lower()
+        if sector:
+            counts[sector] = counts.get(sector, 0) + 1
+    return counts
 
 
 _TRADING_DAY_CACHE: dict[str, bool] = {}
@@ -1428,6 +1614,16 @@ def manage_positions(
         rec = state["positions"].get(symbol) or {}
         p = actual.get(symbol)
         if not p:
+            ticker = str(rec.get("ticker") or symbol.split("@")[0]).upper()
+            stop = float(rec.get("stop") or 0.0)
+            short_closed = int(rec.get("direction") or 1) < 0
+            last_closed = None
+            try:
+                last_closed = num(client.quote(symbol).get("last"))
+            except Exception:  # noqa: BLE001
+                last_closed = None
+            if stop and _stop_breached(stop, last_closed, short_closed):
+                state.setdefault("last_stop", {})[ticker] = now.isoformat()
             state["positions"].pop(symbol, None)
             events.append({"symbol": symbol, "event": "closed"})
             continue
@@ -1435,6 +1631,11 @@ def manage_positions(
         short = int(rec.get("direction") or 1) < 0
         volume = abs(int(round(qty_raw)))
         if qty_raw == 0 or (short and qty_raw > 0) or (not short and qty_raw < 0):
+            ticker = str(rec.get("ticker") or symbol.split("@")[0]).upper()
+            stop = float(rec.get("stop") or 0.0)
+            last_closed = num(p.get("current_price")) or None
+            if stop and _stop_breached(stop, last_closed, short):
+                state.setdefault("last_stop", {})[ticker] = now.isoformat()
             state["positions"].pop(symbol, None)
             events.append({"symbol": symbol, "event": "closed"})
             continue
@@ -1454,11 +1655,44 @@ def manage_positions(
             last = num(p.get("current_price")) or entry
         profit_ticks = (last - entry) / tick * direction
         close_side = "BUY" if short else "SELL"
-        if not rec.get("be_done") and profit_ticks >= float(cfg.get("trail_trigger_ticks", 8)) - 1e-9:
-            old_stop = float(rec.get("stop") or 0.0)
-            old_target = float(rec.get("target") or 0.0)
+        # Лучшая достигнутая цена (MFE): трейлинг должен успевать за ценой.
+        best = float(rec.get("best_price") or 0.0)
+        if best <= 0:
+            best = entry
+        if (direction > 0 and last > best) or (direction < 0 and last < best):
+            best = last
+        rec["best_price"] = best
+        trigger_ticks = float(cfg.get("trail_trigger_ticks", 8))
+        action = None
+        if not rec.get("be_done") and profit_ticks >= trigger_ticks - 1e-9:
+            action = "trailing_be"
             new_stop = _align(entry, tick)
             new_target = _align(entry + direction * float(cfg.get("trail_tp_ticks", 28)) * tick, tick)
+            comment = "density trail +8 -> BE, TP +28"
+        elif rec.get("be_done"):
+            gap_ticks = max(1, int(cfg.get("trail_gap_ticks", 8)))
+            min_improve = max(1, int(cfg.get("trail_min_improve_ticks", 2))) * tick
+            old_stop = float(rec.get("stop") or 0.0)
+            old_target = float(rec.get("target") or 0.0)
+            cand_stop = _align(best - direction * gap_ticks * tick, tick)
+            # Стоп не уходит хуже безубытка и не откатывается назад.
+            if direction > 0:
+                cand_stop = max(cand_stop, _align(entry, tick))
+            else:
+                cand_stop = min(cand_stop, _align(entry, tick))
+            improvement = (cand_stop - old_stop) * direction
+            if improvement + 1e-9 >= min_improve:
+                action = "trailing_move"
+                new_stop = cand_stop
+                cand_target = _align(best + direction * gap_ticks * tick, tick)
+                if direction > 0:
+                    new_target = max(old_target, cand_target)
+                else:
+                    new_target = min(old_target, cand_target)
+                comment = "density trailing stop by best price"
+        if action:
+            old_stop = float(rec.get("stop") or 0.0)
+            old_target = float(rec.get("target") or 0.0)
             if active_sltp is None:
                 try:
                     active_sltp = [o for o in client.active_orders() if o.get("sltp_order")]
@@ -1481,7 +1715,7 @@ def manage_positions(
                     pass
             prot = _place_density_protection(
                 client, symbol, short, volume, new_stop, new_target, tick, now,
-                "density trail +8 -> BE, TP +28", cfg=cfg,
+                comment, cfg=cfg,
             )
             if prot.get("error"):
                 # Пытаемся восстановить прежнюю защиту.
@@ -1511,29 +1745,40 @@ def manage_positions(
                             f"{prot['error']}{extra}", cfg)
                 events.append({"symbol": symbol, "event": "trail_error"})
                 continue
-            rec["be_done"] = True
+            if action == "trailing_be":
+                rec["be_done"] = True
+                rec["trailed_at"] = now.isoformat()
             rec["stop"] = new_stop
             rec["target"] = new_target
             rec["sltp_order_id"] = prot.get("order_id")
-            rec["trailed_at"] = now.isoformat()
+            rec["trail_best_price"] = best
             rec.pop("sltp_error", None)
             rec.setdefault("plan", {})["stop"] = new_stop
             rec["plan"]["target"] = new_target
+            event_name = "trailing_be" if action == "trailing_be" else "trailing_move"
             _journal({
                 "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
-                "status": "trailing_be", "symbol": symbol, "ticker": ticker,
-                "entry": entry, "last": last, "profit_ticks": round(profit_ticks, 2),
+                "status": event_name, "symbol": symbol, "ticker": ticker,
+                "entry": entry, "last": last, "best": best,
+                "profit_ticks": round(profit_ticks, 2),
                 "old_stop": old_stop, "new_stop": new_stop,
                 "old_target": old_target, "new_target": new_target,
                 "sltp": prot,
                 "plan": {"setup": "density", "entry": entry, "stop": new_stop, "target": new_target},
             })
-            events.append({"symbol": symbol, "event": "trailing_be"})
+            events.append({"symbol": symbol, "event": event_name})
             if notify:
-                _notify(
-                    f"🔒 Сетап плотностей: {ticker} прошёл +{profit_ticks:.0f} шагов — "
-                    f"SL в безубыток {new_stop}, TP сдвинут на {new_target}", cfg,
-                )
+                if action == "trailing_be":
+                    _notify(
+                        f"🔒 Сетап плотностей: {ticker} прошёл +{profit_ticks:.0f} шагов — "
+                        f"SL в безубыток {new_stop}, TP сдвинут на {new_target}", cfg,
+                    )
+                else:
+                    _notify(
+                        f"🔒 Сетап плотностей: {ticker} подтянул защиту — "
+                        f"SL {old_stop}→{new_stop}, TP {old_target}→{new_target} "
+                        f"(лучшая {best})", cfg,
+                    )
             continue
         # Защита могла не встать при филе — доливаем/повторяем.
         if active_sltp is None:
@@ -1588,6 +1833,7 @@ def manage_positions(
                         if em.get("order_id"):
                             rec["emergency_close_order_id"] = em["order_id"]
                             rec["emergency_close_at"] = now.isoformat()
+                        state.setdefault("last_stop", {})[str(ticker).upper()] = now.isoformat()
                         _journal({
                             "ts": now.isoformat(), "action": "autotrade",
                             "strategy": "density", "status": "emergency_close",
@@ -1694,6 +1940,24 @@ def place_orders(
     today = _today(now)
     entries_today = state.setdefault("entries_today", {}).setdefault(today, {})
     cooldown_min = float(cfg.get("reentry_cooldown_min", 10))
+    pause_min = float(cfg.get("pause_after_stop_min", 30.0))
+    sector_limit = int(cfg.get("max_positions_per_sector", 2) or 0)
+    sector_enabled = bool(cfg.get("sector_limit_enabled", True)) and sector_limit > 0
+    dividend_enabled = bool(cfg.get("dividend_filter_enabled", True))
+    dividend_days = int(cfg.get("dividend_guard_days", 3) or 0)
+    meta: dict[str, dict] = {}
+    if sector_enabled or (dividend_enabled and dividend_days > 0):
+        wanted = _active_entry_tickers(state, positions, active_orders)
+        wanted.update(str(c.get("ticker") or "").upper() for c in candidates)
+        wanted.discard("")
+        if wanted and META_PROVIDER is not None:
+            try:
+                meta.update(META_PROVIDER(sorted(wanted), now) or {})
+            except Exception:  # noqa: BLE001 - фильтры fail-open
+                pass
+    sector_counts = (_sector_counts(state, positions, active_orders, meta,
+                                    META_PROVIDER, now)
+                     if sector_enabled else {})
     preflight_fn = preflight_fn or preflight
     pcfg = {
         **root_cfg,
@@ -1712,6 +1976,14 @@ def place_orders(
         symbol = norm_symbol(ticker)
         if symbol in blocked:
             continue
+        left = stop_cooldown_left(state, ticker, now, pause_min)
+        if left > 0:
+            _journal({
+                "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
+                "status": "skipped_stop_cooldown", "ticker": ticker,
+                "minutes_left": round(left, 1),
+            })
+            continue
         last_cancel = state.get("last_cancel", {}).get(ticker)
         if last_cancel and cooldown_min > 0:
             try:
@@ -1720,6 +1992,24 @@ def place_orders(
                     continue
             except ValueError:
                 pass
+        cand_meta = meta.get(ticker) or {}
+        if dividend_enabled and dividend_days > 0 and market_filters.dividend_gap_soon(
+                cand_meta, now, dividend_days):
+            _journal({
+                "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
+                "status": "skipped_dividend_gap", "ticker": ticker,
+                "meta": cand_meta,
+            })
+            continue
+        sector = str(cand_meta.get("sector") or "").strip().lower()
+        if sector_enabled and sector and sector_counts.get(sector, 0) >= sector_limit:
+            _journal({
+                "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
+                "status": "skipped_sector_correlation", "ticker": ticker,
+                "sector": sector, "sector_positions": sector_counts.get(sector, 0),
+                "limit": sector_limit,
+            })
+            continue
         plan = cand.get("plan") or {}
         entry = float(plan.get("entry") or 0.0)
         stop = float(plan.get("stop") or 0.0)
@@ -1819,6 +2109,8 @@ def place_orders(
         slots -= 1
         exposure += value / equity * 100.0
         entries_today[ticker] = entries_today.get(ticker, 0) + 1
+        if sector:
+            sector_counts[sector] = sector_counts.get(sector, 0) + 1
         _journal({
             "ts": now.isoformat(), "action": "autotrade", "strategy": "density",
             "status": "placed", "order_id": oid, "symbol": symbol,
@@ -1911,6 +2203,7 @@ def run_once(
         client, state, cfg, now, orders=orders,
         orderbook_fn=orderbook_fn, notify=notify,
     ))
+    record_stop_times(state, orders, now)
     try:
         account = client.account()
         positions = client.positions()
@@ -1922,7 +2215,11 @@ def run_once(
     out["events"].extend(manage_positions(
         client, state, cfg, now, positions=positions, orders=active_orders, notify=notify,
     ))
-    allowed, reason = entries_allowed(root_cfg, cfg, now)
+    equity = num(account.get("equity"), 0.0) or 0.0
+    session_now, _ = pretrade._session_state(now, root_cfg)
+    daily_pnl = _daily_realized_pnl(client, now) if session_now == "main" else None
+    out["daily_realized_pnl"] = daily_pnl
+    allowed, reason = entries_allowed(root_cfg, cfg, now, equity=equity, daily_pnl=daily_pnl)
     out["entries_allowed"] = allowed
     out["entries_reason"] = reason
     if allowed:

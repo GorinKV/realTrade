@@ -339,10 +339,11 @@ def _place_protection(c: FinamClient, sym: str, qty: int, last: float,
                       comment: str, side: str = "SIDE_SELL") -> bool:
     """Ставит SL+TP на qty, перебирая округления цен под шаг тикера."""
     last_exc: Exception | None = None
+    tick = _tick_size(c, sym)
     sl_cands = ([None] if not sl_price
-                else (_ladder(sl_price, last, side) or [sl_price]))
+                else (_ladder(sl_price, last, side, tick) or [sl_price]))
     tp_cands = ([None] if not tp_price
-                else (_tp_ladder(tp_price, last, side) or [tp_price]))
+                else (_tp_ladder(tp_price, last, side, tick) or [tp_price]))
     for cand_tp in tp_cands:
         for cand_sl in sl_cands:
             try:
@@ -367,23 +368,48 @@ def _place_protection(c: FinamClient, sym: str, qty: int, last: float,
     return False
 
 
-def _ladder(price: float, last: float, side: str = "SIDE_SELL") -> list[float]:
-    """Цена и её округления до 3/2/1 знака — API требует кратность шагу.
+def _aligned_ladder_candidates(price: float, tick: float | None) -> list[float]:
+    """Кандидаты цены: при известном шаге — только кратные шагу, иначе старые округления."""
+    if tick and tick > 0:
+        raw = [
+            round(price / tick) * tick,
+            math.floor(price / tick + 1e-9) * tick,
+            math.ceil(price / tick - 1e-9) * tick,
+            price,
+        ]
+        out: list[float] = []
+        for cand in raw:
+            k = cand / tick
+            if abs(k - round(k)) > 1e-6:
+                continue
+            aligned = round(round(k) * tick, 6)
+            if aligned > 0 and aligned not in out:
+                out.append(aligned)
+        return out
+    return [price, round(price, 3), round(price, 2), round(price, 1)]
 
-    Лонг (SIDE_SELL): стоп ниже рынка, шорт (SIDE_BUY) — выше.
+
+def _ladder(price: float, last: float, side: str = "SIDE_SELL",
+            tick: float | None = None) -> list[float]:
+    """Цена стопа, выровненная по шагу бумаги/фьючерса.
+
+    API требует кратность шагу цены: прежние округления до 3/2/1 знака
+    отклонялись «400 INVALID_ARGUMENT: SLActivationPrice» на фьючерсах с
+    нестандартным шагом. Лонг (SIDE_SELL): стоп ниже рынка, шорт — выше.
     """
     out: list[float] = []
-    for cand in (price, round(price, 3), round(price, 2), round(price, 1)):
+    for cand in _aligned_ladder_candidates(price, tick):
         ok = 0 < cand < last if side == "SIDE_SELL" else cand > last
         if cand not in out and ok:
             out.append(cand)
     return out
 
 
-def _tp_ladder(price: float, last: float, side: str = "SIDE_SELL") -> list[float]:
+def _tp_ladder(price: float, last: float, side: str = "SIDE_SELL",
+               tick: float | None = None) -> list[float]:
     """То же для тейка: лонг — выше рынка, шорт — ниже, иначе заявка исполнится сразу."""
     out: list[float] = []
-    for cand in (price, round(price, 3), round(price, 2), round(price, 1)):
+    for cand in _aligned_ladder_candidates(price, tick):
         ok = cand > last * 1.0005 if side == "SIDE_SELL" else 0 < cand < last * 0.9995
         if cand not in out and ok:
             out.append(cand)

@@ -10,7 +10,7 @@ SELL сначала закрывает лонги, остаток открыва
 SELL/BUY одного объёма в одну секунду без trade_id) отбрасываются: их BUY —
 не покупка в позицию, а возврат займа.
 
-Запуск: python evening_report.py [--no-telegram] [--days 120] [--mode ...]
+Запуск: python evening_report.py [--no-telegram] [--days 365] [--mode ...]
 Расписание (МСК):
   06:50 --mode morning  — утренний отчёт, итоги предыдущего дня;
   18:55 --mode interim  — промежуточный, итоги основной сессии до вечерней;
@@ -36,7 +36,7 @@ from pretrade import load_config
 OUT = Path("/opt/app/scripts/analysis")
 TELEGRAM_CONF = Path("/opt/app/telegram.local.json")
 MSK = ZoneInfo("Europe/Moscow")
-DEFAULT_DAYS = 120
+DEFAULT_DAYS = 365
 TRADES_LIMIT = 1000  # API отдаёт не больше 1000 сделок на запрос
 SPLIT_FLOOR = timedelta(hours=1)  # мельче не дробим: защита от лавины запросов
 FUTURES_SUFFIX = "@RTSX"
@@ -166,6 +166,11 @@ def fetch_commission(client: FinamClient, day: date) -> float | None:
             "GET", f"/accounts/{client.account_id}/transactions?{query}"
         ).get("transactions") or []
     except Exception:  # noqa: BLE001 - отчёт не должен падать из-за комиссий
+        return None
+    # Брокер проводит комиссию не в момент сделки, а позже (обычно на
+    # следующий день). Пустой ответ вскоре после сессии — это «ещё не
+    # известно», а не «комиссии не было»: иначе в отчёте 0.00 ₽.
+    if not rows:
         return None
     return round(sum(-_rub(r["change"]) for r in rows if r.get("category") == "COMMISSION"), 2)
 

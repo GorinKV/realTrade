@@ -270,3 +270,14 @@ def test_preflight_allows_weekend_per_moex_schedule():
     saturday = datetime(2026, 11, 28, 12, 0, tzinfo=MSK)
     verdict = _preflight(FakeClient(), "SBER", "BUY", 1, 100.0, now=saturday)
     assert verdict.ok, verdict.render()
+
+
+def test_late_entry_block_last_15_minutes():
+    cfg = pretrade.load_config()
+    late = datetime(2026, 12, 28, 18, 25, tzinfo=MSK)
+    blocked, note = pretrade.late_entry_block(late, cfg)
+    assert blocked and "последние 15" in note
+    ok, _ = pretrade.late_entry_block(datetime(2026, 12, 28, 18, 24, tzinfo=MSK), cfg)
+    assert not ok
+    evening, _ = pretrade.late_entry_block(datetime(2026, 12, 28, 19, 30, tzinfo=MSK), cfg)
+    assert not evening  # вечер блокируется отдельно в _session_state

@@ -59,6 +59,10 @@ STOPS_STOCKS_MAX_AGE = 45 * 60
 # generate_analysis_report.py (анализ + автоторговля) ходит раз в час,
 # один пропуск не должен тушить плитку, поэтому 2 часа.
 ANALYSIS_MAX_AGE = 2 * 3600
+# density_autotrade.py ходит каждую минуту и в конце успешного прогона
+# перезаписывает density_state.json. 5 минут без обновления = 5 пропусков.
+DENSITY_STATE_FILE = BASE / "density_state.json"
+DENSITY_AUTOTRADE_MAX_AGE = 5 * 60
 
 # --- MCP-серверы ---
 FINAM_MCP_URL = "https://ai.finam.ru/mcp"
@@ -283,6 +287,8 @@ def collect_service_health(m: Metrics) -> None:
         "stops_stocks": (CONTROL_HEARTBEAT_STOCKS, STOPS_STOCKS_MAX_AGE),
         # generate_analysis_report.py: анализ рынка + автоторговля
         "analysis": (ANALYSIS_DIR / "analysis_latest.md", ANALYSIS_MAX_AGE),
+        # density_autotrade.py: минутный цикл торговли сетапом плотностей
+        "density_autotrade": (DENSITY_STATE_FILE, DENSITY_AUTOTRADE_MAX_AGE),
     }
     for name, (path, max_age) in checks.items():
         try:

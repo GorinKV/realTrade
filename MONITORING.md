@@ -85,6 +85,7 @@ textfile-коллектором. Это дешевле и надёжнее от�
 | `trade_service_up{component="stops_futures"}` | 1, если `control_positions_futures.heartbeat` моложе 5 минут |
 | `trade_service_up{component="stops_stocks"}` | 1, если `control_positions_stocks.heartbeat` моложе 45 минут |
 | `trade_service_up{component="analysis"}` | 1, если `analysis_latest.md` моложе 2 часов |
+| `trade_service_up{component="density_autotrade"}` | 1, если `density_state.json` (минутный цикл `density_autotrade.py`) моложе 5 минут |
 | `trade_service_age_seconds{component}` | возраст доказательства жизни, сек |
 | `trade_mcp_up{target="finam"}` | HTTPS-шлюз `https://ai.finam.ru/mcp` отвечает |
 | `trade_mcp_up{target="tbank"}` | локальный `tinvest-mcp` стартует и отвечает на `initialize` |

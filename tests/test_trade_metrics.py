@@ -68,6 +68,8 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     stocks_hb = tmp_path / "control_positions_stocks.heartbeat"
     futures_hb.write_text("{}", encoding="utf-8")
     stocks_hb.write_text("{}", encoding="utf-8")
+    density_state = tmp_path / "density_state.json"
+    density_state.write_text("{}", encoding="utf-8")
     report = tmp_path / "analysis_latest.md"
     report.write_text("отчёт", encoding="utf-8")
     old = time.time() - 3 * 3600
@@ -78,6 +80,7 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     monkeypatch.setattr(trade_metrics, "STOPS_FUTURES_MAX_AGE", 5 * 60)
     monkeypatch.setattr(trade_metrics, "STOPS_STOCKS_MAX_AGE", 45 * 60)
     monkeypatch.setattr(trade_metrics, "ANALYSIS_DIR", tmp_path)
+    monkeypatch.setattr(trade_metrics, "DENSITY_STATE_FILE", density_state)
 
     m = trade_metrics.Metrics()
     trade_metrics.collect_service_health(m)
@@ -85,6 +88,7 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 1' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="analysis"} 0' in text
+    assert 'trade_service_up{mythos="veles",service="trading",component="density_autotrade"} 1' in text
 
     # упал минутный фьючерсный cron — акционный heartbeat свежий, но
     # stops_futures обязан погаснуть, а stops_stocks остаться живым
@@ -115,3 +119,9 @@ def test_service_health_uses_heartbeat_and_report_age(monkeypatch, tmp_path):
     text = m.text()
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_stocks"} 1' in text
     assert 'trade_service_up{mythos="veles",service="trading",component="stops_futures"} 0' in text
+
+    # density_autotrade перестал обновлять состояние — компонент гаснет
+    density_state.unlink()
+    m = trade_metrics.Metrics()
+    trade_metrics.collect_service_health(m)
+    assert 'trade_service_up{mythos="veles",service="trading",component="density_autotrade"} 0' in m.text()

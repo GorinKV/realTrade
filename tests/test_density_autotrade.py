@@ -21,6 +21,7 @@ def _isolated_journal(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "JOURNAL", tmp_path / "trades.jsonl")
     monkeypatch.setattr(d, "STATE_FILE", tmp_path / "density_state.json")
     monkeypatch.setattr(d, "notify", lambda *a, **k: False, raising=False)
+    monkeypatch.setattr(d, "META_PROVIDER", lambda *a, **k: {}, raising=False)
 
 
 def _lvl(price, qty, is_density=False, ratio=None):
@@ -737,3 +738,98 @@ def test_build_universe_takes_top_n_by_turnover(monkeypatch):
         })
     out = d.build_universe(rows, cfg, datetime(2026, 12, 29, 12, 0, tzinfo=MSK), equity=100_000)
     assert [r["SECID"] for r in out] == ["AAA", "BBB"]
+
+
+# --- идеи владельца 29.12: пауза после стопа, лимит убытка, конец сессии ---
+def test_entries_allowed_blocks_last_15_minutes_and_daily_loss(monkeypatch):
+    root = load_config()
+    cfg = d.load_density_config(root)
+    monkeypatch.setattr(d, "is_trading_day", lambda now=None: True)
+    late = datetime(2026, 12, 28, 18, 30, tzinfo=MSK)
+    ok, reason = d.entries_allowed(root, cfg, late)
+    assert not ok and "последние" in reason
+    early = datetime(2026, 12, 28, 18, 20, tzinfo=MSK)
+    ok, reason = d.entries_allowed(root, cfg, early, equity=30000.0, daily_pnl=-100.0)
+    assert ok, reason
+    ok, reason = d.entries_allowed(root, cfg, early, equity=30000.0, daily_pnl=-601.0)
+    assert not ok and "дневной лимит убытка" in reason
+
+
+def test_stop_times_from_sl_executed_and_cooldown_in_place_orders():
+    now = datetime(2026, 12, 29, 11, 0, tzinfo=MSK)
+    orders = [{
+        "status": "ORDER_STATUS_SL_EXECUTED",
+        "withdraw_at": "2026-12-29T07:50:00Z",  # 10:50 MSK
+        "sltp_order": {"symbol": "T00@MISX"},
+    }, {
+        "status": "ORDER_STATUS_SL_EXECUTED",
+        "withdraw_at": "2026-12-29T08:40:00Z",  # 11:40 MSK — позже now, не берём
+        "sltp_order": {"symbol": "T01@MISX"},
+    }]
+    state = {"pending": {}, "positions": {}, "last_cancel": {}, "entries_today": {}}
+    d.record_stop_times(state, orders, now)
+    assert "T00" in state["last_stop"]
+    assert "T01" not in state["last_stop"]
+    assert d.stop_cooldown_left(state, "T00", now, 30.0) > 0
+    assert d.stop_cooldown_left(state, "T01", now, 30.0) == 0
+    client = FakeOrderClient(equity=30000.0)
+    root = load_config()
+    cfg = {**d.DEFAULTS, "pause_after_stop_min": 30.0}
+    events = d.place_orders(
+        client, state, _candidates(2), cfg, now,
+        account=client.account(), positions=[], active_orders=[],
+        root_cfg=root, notify=False, preflight_fn=_ok_preflight,
+    )
+    placed = [e["ticker"] for e in events if e["event"] == "placed"]
+    assert placed == ["T01"]
+    rows = [json.loads(x) for x in d.JOURNAL.read_text(encoding="utf-8").strip().splitlines()]
+    assert any(r["status"] == "skipped_stop_cooldown" and r["ticker"] == "T00" for r in rows)
+
+
+def test_place_orders_sector_limit_and_dividend_gap(monkeypatch):
+    root = load_config()
+    cfg = {**d.DEFAULTS, "sector_limit_enabled": True, "max_positions_per_sector": 2,
+           "dividend_filter_enabled": True, "dividend_guard_days": 3}
+    now = datetime(2026, 12, 29, 11, 0, tzinfo=MSK)
+    meta = {t: {"sector": "energy", "next_dividend": None, "last_buy_date": None}
+            for t in ("T00", "T01", "T02")}
+    meta["T01"] = {"sector": "energy", "next_dividend": "2026-12-30", "last_buy_date": "2026-12-29"}
+    monkeypatch.setattr(d, "META_PROVIDER", lambda tickers, when=None: meta)
+    client = FakeOrderClient(equity=30000.0)
+    state = {"pending": {}, "positions": {}, "last_cancel": {}, "entries_today": {}}
+    events = d.place_orders(
+        client, state, _candidates(3), cfg, now,
+        account=client.account(), positions=[], active_orders=[],
+        root_cfg=root, notify=False, preflight_fn=_ok_preflight,
+    )
+    placed = [e["ticker"] for e in events if e["event"] == "placed"]
+    assert placed == ["T00", "T02"]
+    rows = [json.loads(x) for x in d.JOURNAL.read_text(encoding="utf-8").strip().splitlines()]
+    assert any(r["status"] == "skipped_dividend_gap" and r["ticker"] == "T01" for r in rows)
+
+
+def test_trailing_ratchets_stop_after_new_high_and_does_not_retreat():
+    state = _state_pos_long()
+    pos = {"symbol": "SBER@MISX", "quantity": 10, "average_price": 100.0, "current_price": 100.09}
+    old = {"order_id": "OLD", "status": "ORDER_STATUS_WATCHING",
+           "sltp_order": {"symbol": "SBER@MISX", "side": "SIDE_SELL", "quantity_sl": 10,
+                          "sl_price": 99.96, "tp_price": 100.22}}
+    c = FakeSltpClient(positions=[pos], orders=[old], quote_last=100.09)
+    t0 = datetime(2026, 12, 28, 11, 0, tzinfo=MSK)
+    d.manage_positions(c, state, d.DEFAULTS, t0, positions=[pos], orders=[old], notify=False)
+    assert state["positions"]["SBER@MISX"]["stop"] == 100.00
+
+    c._quote_last = 100.11
+    events = d.manage_positions(c, state, d.DEFAULTS, t0 + timedelta(minutes=1),
+                                positions=[pos], orders=c.active_orders(), notify=False)
+    assert any(e["event"] == "trailing_move" for e in events)
+    rec = state["positions"]["SBER@MISX"]
+    assert rec["best_price"] == 100.11
+    assert rec["stop"] == 100.03  # лучшая 100.11 − 8 шагов
+    assert rec["target"] == 100.28
+    # Цена откатилась: трейлинг не двигает стоп назад.
+    c._quote_last = 100.08
+    events2 = d.manage_positions(c, state, d.DEFAULTS, t0 + timedelta(minutes=2),
+                                 positions=[pos], orders=c.active_orders(), notify=False)
+    assert not any(e["event"].startswith("trailing") for e in events2)
+    assert state["positions"]["SBER@MISX"]["stop"] == 100.03

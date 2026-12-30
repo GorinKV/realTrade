@@ -184,3 +184,12 @@ def test_main_writes_mode_file(monkeypatch, tmp_path):
     assert er.main(["--no-telegram", "--mode", "full"]) == 0
     assert (tmp_path / "evening_latest.md").exists()
     assert "Полный отчёт за день" in (tmp_path / "evening_full.md").read_text(encoding="utf-8")
+
+
+def test_fetch_commission_empty_transactions_means_unknown():
+    """Пустой /transactions вскоре после сессии — комиссия ещё не проведена, не 0."""
+    class Client:
+        account_id = "1"
+        def request(self, *a, **k):
+            return {"transactions": []}
+    assert er.fetch_commission(Client(), datetime(2026, 12, 29, tzinfo=MSK).date()) is None

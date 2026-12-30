@@ -49,6 +49,7 @@ DEFAULT_CONFIG: dict = {
         "start": "07:15", "end": "18:40",
         "evening_start": "19:00", "evening_end": "23:50",
         "allow_evening_entries": False,
+        "no_entry_last_min": 15,
     },
     "futures_limits": {
         "max_entries_per_symbol_per_day": 2,
@@ -137,6 +138,40 @@ def _session_state(now: datetime, cfg: dict) -> tuple[str, str]:
 def _in_session(now: datetime, cfg: dict) -> tuple[bool, str]:
     state, note = _session_state(now, cfg)
     return state in ("main", "evening"), note
+
+
+def _session_end_min(cfg: dict) -> int:
+    session = cfg.get("session") or {}
+    try:
+        hh, mm = str(session.get("end", "18:40")).split(":")
+        return int(hh) * 60 + int(mm)
+    except (ValueError, AttributeError):
+        return 18 * 60 + 40
+
+
+def late_entry_block(now: datetime, cfg: dict) -> tuple[bool, str]:
+    """Запрет новых входов в последние N минут основной сессии.
+
+    Правило владельца 29.12.2026 (идея 2): за 15 минут до закрытия
+    основной сессии новые входы не открываем — не успеваем сопровождать
+    позицию и получаем вход на закрытии. Закрытие позиций разрешено.
+    """
+    session = cfg.get("session") or {}
+    try:
+        tail = float(session.get("no_entry_last_min", 15) or 0)
+    except (TypeError, ValueError):
+        tail = 15.0
+    if tail <= 0:
+        return False, ""
+    now_msk = now.astimezone(MSK)
+    minutes = now_msk.hour * 60 + now_msk.minute
+    end = _session_end_min(cfg)
+    start = end - int(round(tail))
+    if start <= minutes <= end:
+        return True, (f"последние {tail:g} мин основной сессии "
+                      f"({start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}) — "
+                      f"новые входы запрещены")
+    return False, ""
 
 
 def _is_futures_symbol(symbol: str) -> bool:
@@ -439,6 +474,11 @@ def preflight(
     if session_state == "evening_closed" and is_closing:
         session_ok = True
         session_note = "вечерняя сессия — только закрытие позиции"
+    if session_state == "main" and not is_closing:
+        late, late_note = late_entry_block(now, cfg)
+        if late:
+            session_ok = False
+            session_note = late_note
     checks.append(Check("сессия", session_ok, session_note))
     if _is_futures_symbol(symbol) and not is_closing:
         checks.extend(_futures_day_guard(client, symbol, side, now, cfg))
