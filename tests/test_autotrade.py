@@ -196,7 +196,9 @@ def test_check_rule_allows_few_trades():
 def test_check_rule_blocks_max_trades_per_day():
     cfg = autotrade_cfg()
     cfg["enabled"] = True
-    state = check_rule(FakeClient(trades=50), cfg, NOW)
+    limit = int(cfg["max_trades_per_day"])
+    assert limit > 0
+    state = check_rule(FakeClient(trades=limit), cfg, NOW)
     assert state["allowed"] is False
     assert "сделок" in state["reason"]
 
