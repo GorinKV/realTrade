@@ -442,10 +442,10 @@ def main() -> int:
     # Команда владельца (Telegram): фьючерсы — тикеры в формате @RTSX, без данных — выкидываем
     futures_candidates = (
         ("BRF7@RTSX", "Фьючерс: нефть Brent (BR-1.27)"),
-        ("NGZ6@RTSX", "Фьючерс: природный газ (NG-12.26)"),
-        ("GNZ6@RTSX", "Фьючерс: золото (GOLDM-12.26)"),
-        ("SVZ6@RTSX", "Фьючерс: серебро (SI/SILV-12.26)"),
-        ("SIZ6@RTSX", "Фьючерс: Si-12.26 (USD/RUB)"),
+        ("NGF7@RTSX", "Фьючерс: природный газ (NG-1.27)"),
+        ("GNH7@RTSX", "Фьючерс: золото (GOLDM-3.27)"),
+        ("SVH7@RTSX", "Фьючерс: серебро (SILV-3.27)"),
+        ("SIH7@RTSX", "Фьючерс: Si-3.27 (USD/RUB)"),
     )
     mix = front_mix_contract(client)
     if mix:

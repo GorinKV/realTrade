@@ -42,3 +42,38 @@ def test_build_reminders_position_on_expiring_contract():
     rem = build_reminders(today, lines, positions=positions)
     assert len(rem) == 2
     assert "Позиция BRZ6" in rem[1]
+
+
+def test_build_reminders_moex_expiry_overrides_stale_comment():
+    today = date(2027, 1, 1)
+    # Комментарий устарел (старая дата), но MOEX говорит 04.01.2027 — 3 дня.
+    lines = ["BRF7     # Нефть Brent          до 02.12.2026"]
+    rem = build_reminders(today, lines, expiries={"BRF7": date(2027, 1, 4)})
+    assert len(rem) == 1
+    assert "04.01.2027" in rem[0]
+    assert "через 3 дн." in rem[0]
+
+
+def test_build_reminders_position_not_in_poll_uses_moex_map():
+    today = date(2027, 1, 1)
+    rem = build_reminders(
+        today,
+        [],
+        positions=[{"symbol": "BRF7@RTSX", "qty": 1}],
+        expiries={"BRF7": date(2027, 1, 4)},
+    )
+    assert len(rem) == 1
+    assert "Позиция BRF7" in rem[0]
+    assert "04.01.2027" in rem[0]
+
+
+def test_build_reminders_custom_within_days():
+    today = date(2027, 1, 1)
+    rem = build_reminders(
+        today,
+        ["BRF7"],
+        expiries={"BRF7": date(2027, 1, 5)},
+        within_days=4,
+    )
+    assert len(rem) == 1
+    assert "через 4 дн." in rem[0]

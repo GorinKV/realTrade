@@ -21,3 +21,4 @@ density_scan_latest.json
 density_autotrade.cron.log
 market_filters_cache.json
 period_report.cron.log
+futures_expiry_watch.cron.log
